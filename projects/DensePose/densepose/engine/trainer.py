@@ -1,7 +1,4 @@
-# Copyright (c) Facebook, Inc. and its affiliates. All Rights Reserved
-
-# pyre-unsafe
-
+# Copyright (c) Facebook, Inc. and its affiliates.
 import logging
 import os
 from collections import OrderedDict
@@ -9,55 +6,56 @@ from typing import List, Optional, Union
 import torch
 from torch import nn
 
-from detectron2.checkpoint import DetectionCheckpointer
-from detectron2.config import CfgNode
-from detectron2.engine import DefaultTrainer
-from detectron2.evaluation import (
+from detectron2.checkpoint.detection_checkpoint import DetectionCheckpointer
+from detectron2.config.config import CfgNode
+from detectron2.engine.defaults import DefaultTrainer
+from detectron2.evaluation.evaluator import (
     DatasetEvaluator,
     DatasetEvaluators,
     inference_on_dataset,
-    print_csv_format,
 )
+from detectron2.evaluation.testing import print_csv_format
 from detectron2.solver.build import get_default_optimizer_params, maybe_add_gradient_clipping
 from detectron2.utils import comm
 from detectron2.utils.events import EventWriter, get_event_storage
 
-from densepose import DensePoseDatasetMapperTTA, DensePoseGeneralizedRCNNWithTTA, load_from_cfg
-from densepose.data import (
-    DatasetMapper,
+from densepose.data.build import (
     build_combined_loader,
     build_detection_test_loader,
     build_detection_train_loader,
     build_inference_based_loaders,
     has_inference_based_loaders,
 )
+from densepose.data.dataset_mapper import DatasetMapper
 from densepose.evaluation.d2_evaluator_adapter import Detectron2COCOEvaluatorAdapter
 from densepose.evaluation.evaluator import DensePoseCOCOEvaluator, build_densepose_evaluator_storage
-from densepose.modeling.cse import Embedder
+from densepose.modeling.cse.embedder import Embedder
+from densepose.modeling.test_time_augmentation import (
+    DensePoseDatasetMapperTTA,
+    DensePoseGeneralizedRCNNWithTTA,
+)
+from densepose.utils.transform import load_from_cfg
 
 
 class SampleCountingLoader:
+    """Records the number of instances per dataset of each batch as the scalars "batch/<dataset>"."""
+
     def __init__(self, loader):
         self.loader = loader
 
     def __iter__(self):
         it = iter(self.loader)
         storage = get_event_storage()
-        while True:
-            try:
-                batch = next(it)
-                num_inst_per_dataset = {}
-                for data in batch:
-                    dataset_name = data["dataset"]
-                    if dataset_name not in num_inst_per_dataset:
-                        num_inst_per_dataset[dataset_name] = 0
-                    num_inst = len(data["instances"])
-                    num_inst_per_dataset[dataset_name] += num_inst
-                for dataset_name in num_inst_per_dataset:
-                    storage.put_scalar(f"batch/{dataset_name}", num_inst_per_dataset[dataset_name])
-                yield batch
-            except StopIteration:
-                break
+        for batch in it:
+            num_inst_per_dataset = {}
+            for data in batch:
+                dataset_name = data["dataset"]
+                num_inst_per_dataset[dataset_name] = num_inst_per_dataset.get(
+                    dataset_name, 0
+                ) + len(data["instances"])
+            for dataset_name, num_inst in num_inst_per_dataset.items():
+                storage.put_scalar(f"batch/{dataset_name}", num_inst)
+            yield batch
 
 
 class SampleCountMetricPrinter(EventWriter):
@@ -66,11 +64,13 @@ class SampleCountMetricPrinter(EventWriter):
 
     def write(self):
         storage = get_event_storage()
-        batch_stats_strs = []
-        for key, buf in storage.histories().items():
-            if key.startswith("batch/"):
-                batch_stats_strs.append(f"{key} {buf.avg(20)}")
-        self.logger.info(", ".join(batch_stats_strs))
+        self.logger.info(
+            ", ".join(
+                f"{key} {buf.avg(20)}"
+                for key, buf in storage.histories().items()
+                if key.startswith("batch/")
+            )
+        )
 
 
 class Trainer(DefaultTrainer):
@@ -79,12 +79,9 @@ class Trainer(DefaultTrainer):
         if isinstance(model, nn.parallel.DistributedDataParallel):
             model = model.module
         if hasattr(model, "roi_heads") and hasattr(model.roi_heads, "embedder"):
-            # pyrefly: ignore [bad-return]
             return model.roi_heads.embedder
         return None
 
-    # TODO: the only reason to copy the base class code here is to pass the embedder from
-    # the model to the evaluator; that should be refactored to avoid unnecessary copy-pasting
     @classmethod
     def test(
         cls,
@@ -93,15 +90,10 @@ class Trainer(DefaultTrainer):
         evaluators: Optional[Union[DatasetEvaluator, List[DatasetEvaluator]]] = None,
     ):
         """
-        Args:
-            cfg (CfgNode):
-            model (nn.Module):
-            evaluators (DatasetEvaluator, list[DatasetEvaluator] or None): if None, will call
-                :meth:`build_evaluator`. Otherwise, must have the same length as
-                ``cfg.DATASETS.TEST``.
-
-        Returns:
-            dict: a dict of result metrics
+        DefaultTrainer.test, except that the evaluators it builds get the embedder of the
+        model, and that without DENSEPOSE_EVALUATION.DISTRIBUTED_INFERENCE only the main
+        process runs inference. `evaluators`, if given, match ``cfg.DATASETS.TEST``.
+        Returns a dict of result metrics.
         """
         logger = logging.getLogger(__name__)
         if isinstance(evaluators, DatasetEvaluator):
@@ -114,8 +106,6 @@ class Trainer(DefaultTrainer):
         results = OrderedDict()
         for idx, dataset_name in enumerate(cfg.DATASETS.TEST):
             data_loader = cls.build_test_loader(cfg, dataset_name)
-            # When evaluators are passed in as arguments,
-            # implicitly assume that evaluators can be created before data_loader.
             if evaluators is not None:
                 evaluator = evaluators[idx]
             else:
@@ -123,7 +113,7 @@ class Trainer(DefaultTrainer):
                     embedder = cls.extract_embedder_from_model(model)
                     evaluator = cls.build_evaluator(cfg, dataset_name, embedder=embedder)
                 except NotImplementedError:
-                    logger.warn(
+                    logger.warning(
                         "No evaluator found. Use `DefaultTrainer.test(evaluators=)`, "
                         "or implement its `build_evaluator` method."
                     )
@@ -157,33 +147,22 @@ class Trainer(DefaultTrainer):
     ) -> DatasetEvaluators:
         if output_folder is None:
             output_folder = os.path.join(cfg.OUTPUT_DIR, "inference")
-        evaluators = []
         distributed = cfg.DENSEPOSE_EVALUATION.DISTRIBUTED_INFERENCE
-        # Note: we currently use COCO evaluator for both COCO and LVIS datasets
-        # to have compatible metrics. LVIS bbox evaluator could also be used
-        # with an adapter to properly handle filtered / mapped categories
-        # evaluator_type = MetadataCatalog.get(dataset_name).evaluator_type
-        # if evaluator_type == "coco":
-        #     evaluators.append(COCOEvaluator(dataset_name, output_dir=output_folder))
-        # elif evaluator_type == "lvis":
-        #     evaluators.append(LVISEvaluator(dataset_name, output_dir=output_folder))
-        evaluators.append(
+        # The COCO evaluator is used for LVIS datasets too, to have compatible metrics.
+        evaluators = [
             Detectron2COCOEvaluatorAdapter(
                 dataset_name, output_dir=output_folder, distributed=distributed
             )
-        )
+        ]
         if cfg.MODEL.DENSEPOSE_ON:
-            # pyrefly: ignore [bad-argument-type]
-            storage = build_densepose_evaluator_storage(cfg, output_folder)
             evaluators.append(
-                # pyrefly: ignore [bad-argument-type]
                 DensePoseCOCOEvaluator(
                     dataset_name,
                     distributed,
                     output_folder,
                     evaluator_type=cfg.DENSEPOSE_EVALUATION.TYPE,
                     min_iou_threshold=cfg.DENSEPOSE_EVALUATION.MIN_IOU_THRESHOLD,
-                    storage=storage,
+                    storage=build_densepose_evaluator_storage(cfg, output_folder),
                     embedder=embedder,
                     should_evaluate_mesh_alignment=cfg.DENSEPOSE_EVALUATION.EVALUATE_MESH_ALIGNMENT,
                     mesh_alignment_mesh_names=cfg.DENSEPOSE_EVALUATION.MESH_ALIGNMENT_MESH_NAMES,
@@ -193,6 +172,7 @@ class Trainer(DefaultTrainer):
 
     @classmethod
     def build_optimizer(cls, cfg: CfgNode, model: nn.Module):
+        cse_cfg = cfg.MODEL.ROI_DENSEPOSE_HEAD.CSE
         params = get_default_optimizer_params(
             model,
             base_lr=cfg.SOLVER.BASE_LR,
@@ -200,12 +180,8 @@ class Trainer(DefaultTrainer):
             bias_lr_factor=cfg.SOLVER.BIAS_LR_FACTOR,
             weight_decay_bias=cfg.SOLVER.WEIGHT_DECAY_BIAS,
             overrides={
-                "features": {
-                    "lr": cfg.SOLVER.BASE_LR * cfg.MODEL.ROI_DENSEPOSE_HEAD.CSE.FEATURES_LR_FACTOR,
-                },
-                "embeddings": {
-                    "lr": cfg.SOLVER.BASE_LR * cfg.MODEL.ROI_DENSEPOSE_HEAD.CSE.EMBEDDING_LR_FACTOR,
-                },
+                "features": {"lr": cfg.SOLVER.BASE_LR * cse_cfg.FEATURES_LR_FACTOR},
+                "embeddings": {"lr": cfg.SOLVER.BASE_LR * cse_cfg.EMBEDDING_LR_FACTOR},
             },
         )
         optimizer = torch.optim.SGD(
@@ -215,7 +191,6 @@ class Trainer(DefaultTrainer):
             nesterov=cfg.SOLVER.NESTEROV,
             weight_decay=cfg.SOLVER.WEIGHT_DECAY,
         )
-        # pyre-fixme[6]: For 2nd param expected `Type[Optimizer]` but got `SGD`.
         return maybe_add_gradient_clipping(cfg, optimizer)
 
     @classmethod
@@ -224,6 +199,7 @@ class Trainer(DefaultTrainer):
 
     @classmethod
     def build_train_loader(cls, cfg: CfgNode):
+        """With bootstrap datasets, the loader also draws data inferred by BOOTSTRAP_MODEL."""
         data_loader = build_detection_train_loader(cfg, mapper=DatasetMapper(cfg, True))
         if not has_inference_based_loaders(cfg):
             return data_loader
@@ -231,11 +207,9 @@ class Trainer(DefaultTrainer):
         model.to(cfg.BOOTSTRAP_MODEL.DEVICE)
         DetectionCheckpointer(model).resume_or_load(cfg.BOOTSTRAP_MODEL.WEIGHTS, resume=False)
         inference_based_loaders, ratios = build_inference_based_loaders(cfg, model)
-        loaders = [data_loader] + inference_based_loaders
-        ratios = [1.0] + ratios
-        combined_data_loader = build_combined_loader(cfg, loaders, ratios)
-        sample_counting_loader = SampleCountingLoader(combined_data_loader)
-        return sample_counting_loader
+        return SampleCountingLoader(
+            build_combined_loader(cfg, [data_loader] + inference_based_loaders, [1.0] + ratios)
+        )
 
     def build_writers(self):
         writers = super().build_writers()
@@ -245,12 +219,9 @@ class Trainer(DefaultTrainer):
     @classmethod
     def test_with_TTA(cls, cfg: CfgNode, model):
         logger = logging.getLogger("detectron2.trainer")
-        # In the end of training, run an evaluation with TTA
-        # Only support some R-CNN models.
         logger.info("Running inference with test-time augmentation ...")
-        transform_data = load_from_cfg(cfg)
         model = DensePoseGeneralizedRCNNWithTTA(
-            cfg, model, transform_data, DensePoseDatasetMapperTTA(cfg)
+            cfg, model, load_from_cfg(cfg), DensePoseDatasetMapperTTA(cfg)
         )
         evaluators = [
             cls.build_evaluator(
@@ -258,6 +229,5 @@ class Trainer(DefaultTrainer):
             )
             for name in cfg.DATASETS.TEST
         ]
-        res = cls.test(cfg, model, evaluators)  # pyre-ignore[6]
-        res = OrderedDict({k + "_TTA": v for k, v in res.items()})
-        return res
+        res = cls.test(cfg, model, evaluators)
+        return OrderedDict({k + "_TTA": v for k, v in res.items()})

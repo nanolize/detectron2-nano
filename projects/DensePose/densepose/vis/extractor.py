@@ -1,26 +1,18 @@
 # Copyright (c) Facebook, Inc. and its affiliates.
-
-# pyre-unsafe
 import logging
-from typing import List, Optional, Sequence, Tuple
 import torch
 
 from detectron2.layers.nms import batched_nms
 from detectron2.structures.instances import Instances
 
-from densepose.converters import ToChartResultConverterWithConfidences
-from densepose.structures import (
-    DensePoseChartResultWithConfidences,
-    DensePoseEmbeddingPredictorOutput,
-)
-from densepose.vis.bounding_box import BoundingBoxVisualizer, ScoredBoundingBoxVisualizer
-from densepose.vis.densepose_outputs_vertex import DensePoseOutputsVertexVisualizer
-from densepose.vis.densepose_results import DensePoseResultsVisualizer
+from densepose.converters.to_chart_result import ToChartResultConverterWithConfidences
 
 from .base import CompoundVisualizer
+from .bounding_box import BoundingBoxVisualizer, ScoredBoundingBoxVisualizer
+from .densepose_outputs_vertex import DensePoseOutputsVertexVisualizer
+from .densepose_results import DensePoseResultsVisualizer
 
-Scores = Sequence[float]
-DensePoseChartResultsWithConfidences = List[DensePoseChartResultWithConfidences]
+# Extractors take instances and an optional selection (mask or indices) of them.
 
 
 def extract_scores_from_instances(instances: Instances, select=None):
@@ -39,12 +31,9 @@ def extract_boxes_xywh_from_instances(instances: Instances, select=None):
 
 
 def create_extractor(visualizer: object):
-    """
-    Create an extractor for the provided visualizer
-    """
+    """Returns the extractor of the data that the visualizer takes; None if there is none."""
     if isinstance(visualizer, CompoundVisualizer):
-        extractors = [create_extractor(v) for v in visualizer.visualizers]
-        return CompoundExtractor(extractors)
+        return CompoundExtractor([create_extractor(v) for v in visualizer.visualizers])
     elif isinstance(visualizer, DensePoseResultsVisualizer):
         return DensePoseResultExtractor()
     elif isinstance(visualizer, ScoredBoundingBoxVisualizer):
@@ -53,27 +42,16 @@ def create_extractor(visualizer: object):
         return extract_boxes_xywh_from_instances
     elif isinstance(visualizer, DensePoseOutputsVertexVisualizer):
         return DensePoseOutputsExtractor()
-    else:
-        logger = logging.getLogger(__name__)
-        logger.error(f"Could not create extractor for {visualizer}")
-        return None
+    logging.getLogger(__name__).error(f"Could not create extractor for {visualizer}")
+    return None
 
 
 class BoundingBoxExtractor:
-    """
-    Extracts bounding boxes from instances
-    """
-
     def __call__(self, instances: Instances):
-        boxes_xywh = extract_boxes_xywh_from_instances(instances)
-        return boxes_xywh
+        return extract_boxes_xywh_from_instances(instances)
 
 
 class ScoredBoundingBoxExtractor:
-    """
-    Extracts bounding boxes from instances
-    """
-
     def __call__(self, instances: Instances, select=None):
         scores = extract_scores_from_instances(instances)
         boxes_xywh = extract_boxes_xywh_from_instances(instances)
@@ -86,81 +64,48 @@ class ScoredBoundingBoxExtractor:
 
 
 class DensePoseResultExtractor:
-    """
-    Extracts DensePose chart result with confidences from instances
-    """
+    """Extracts the chart results with confidences and the (unselected) XYWH boxes."""
 
-    def __call__(
-        self, instances: Instances, select=None
-    ) -> Tuple[Optional[DensePoseChartResultsWithConfidences], Optional[torch.Tensor]]:
-        if instances.has("pred_densepose") and instances.has("pred_boxes"):
-            dpout = instances.pred_densepose
-            boxes_xyxy = instances.pred_boxes
-            boxes_xywh = extract_boxes_xywh_from_instances(instances)
-            if select is not None:
-                dpout = dpout[select]
-                boxes_xyxy = boxes_xyxy[select]
-            converter = ToChartResultConverterWithConfidences()
-            results = [converter.convert(dpout[i], boxes_xyxy[[i]]) for i in range(len(dpout))]
-            return results, boxes_xywh
-        else:
+    def __call__(self, instances: Instances, select=None):
+        if not (instances.has("pred_densepose") and instances.has("pred_boxes")):
             return None, None
+        dpout = instances.pred_densepose
+        boxes_xyxy = instances.pred_boxes
+        boxes_xywh = extract_boxes_xywh_from_instances(instances)
+        if select is not None:
+            dpout = dpout[select]
+            boxes_xyxy = boxes_xyxy[select]
+        converter = ToChartResultConverterWithConfidences()
+        results = [converter.convert(dpout[i], boxes_xyxy[[i]]) for i in range(len(dpout))]
+        return results, boxes_xywh
 
 
 class DensePoseOutputsExtractor:
-    """
-    Extracts DensePose result from instances
-    """
+    """Extracts the predictor outputs, the (unselected) XYWH boxes and the predicted classes."""
 
-    def __call__(
-        self,
-        instances: Instances,
-        select=None,
-    ) -> Tuple[
-        Optional[DensePoseEmbeddingPredictorOutput], Optional[torch.Tensor], Optional[List[int]]
-    ]:
+    def __call__(self, instances: Instances, select=None):
         if not (instances.has("pred_densepose") and instances.has("pred_boxes")):
             return None, None, None
 
         dpout = instances.pred_densepose
-        boxes_xyxy = instances.pred_boxes
         boxes_xywh = extract_boxes_xywh_from_instances(instances)
-
-        if instances.has("pred_classes"):
-            classes = instances.pred_classes.tolist()
-        else:
-            classes = None
-
+        classes = instances.pred_classes.tolist() if instances.has("pred_classes") else None
         if select is not None:
             dpout = dpout[select]
-            boxes_xyxy = boxes_xyxy[select]
             if classes is not None:
                 classes = classes[select]
-
         return dpout, boxes_xywh, classes
 
 
 class CompoundExtractor:
-    """
-    Extracts data for CompoundVisualizer
-    """
-
     def __init__(self, extractors):
         self.extractors = extractors
 
     def __call__(self, instances: Instances, select=None):
-        datas = []
-        for extractor in self.extractors:
-            data = extractor(instances, select)
-            datas.append(data)
-        return datas
+        return [extractor(instances, select) for extractor in self.extractors]
 
 
 class NmsFilteredExtractor:
-    """
-    Extracts data in the format accepted by NmsFilteredVisualizer
-    """
-
     def __init__(self, extractor, iou_threshold):
         self.extractor = extractor
         self.iou_threshold = iou_threshold
@@ -172,9 +117,7 @@ class NmsFilteredExtractor:
             return None
         select_local_idx = batched_nms(
             boxes_xywh,
-            # pyrefly: ignore [bad-argument-type]
             scores,
-            # pyrefly: ignore [bad-argument-type]
             torch.zeros(len(scores), dtype=torch.int32),
             iou_threshold=self.iou_threshold,
         ).squeeze()
@@ -185,10 +128,6 @@ class NmsFilteredExtractor:
 
 
 class ScoreThresholdedExtractor:
-    """
-    Extracts data in the format accepted by ScoreThresholdedVisualizer
-    """
-
     def __init__(self, extractor, min_score):
         self.extractor = extractor
         self.min_score = min_score
@@ -199,5 +138,4 @@ class ScoreThresholdedExtractor:
             return None
         select_local = scores > self.min_score
         select = select_local if select is None else (select & select_local)
-        data = self.extractor(instances, select=select)
-        return data
+        return self.extractor(instances, select=select)

@@ -1,37 +1,23 @@
 # Copyright (c) Facebook, Inc. and its affiliates.
-
-# pyre-unsafe
-
 from dataclasses import dataclass
 from enum import Enum
 
-from detectron2.config import CfgNode
+from detectron2.config.config import CfgNode
 
 
 class DensePoseUVConfidenceType(Enum):
     """
-    Statistical model type for confidence learning, possible values:
-     - "iid_iso": statistically independent identically distributed residuals
-         with anisotropic covariance
-     - "indep_aniso": statistically independent residuals with anisotropic
-         covariances
-    For details, see:
-    N. Neverova, D. Novotny, A. Vedaldi "Correlated Uncertainty for Learning
-    Dense Correspondences from Noisy Labels", p. 918--926, in Proc. NIPS 2019
+    Statistical model of the UV residuals (Neverova et al., "Correlated Uncertainty for
+    Learning Dense Correspondences from Noisy Labels", NeurIPS 2019): independent identically
+    distributed with isotropic covariance, or independent with anisotropic covariances.
     """
 
-    # fmt: off
-    IID_ISO     = "iid_iso"
+    IID_ISO = "iid_iso"
     INDEP_ANISO = "indep_aniso"
-    # fmt: on
 
 
 @dataclass
 class DensePoseUVConfidenceConfig:
-    """
-    Configuration options for confidence on UV data
-    """
-
     enabled: bool = False
     # lower bound on UV confidences
     epsilon: float = 0.01
@@ -40,10 +26,6 @@ class DensePoseUVConfidenceConfig:
 
 @dataclass
 class DensePoseSegmConfidenceConfig:
-    """
-    Configuration options for confidence on segmentation
-    """
-
     enabled: bool = False
     # lower bound on confidence values
     epsilon: float = 0.01
@@ -51,25 +33,20 @@ class DensePoseSegmConfidenceConfig:
 
 @dataclass
 class DensePoseConfidenceModelConfig:
-    """
-    Configuration options for confidence models
-    """
-
-    # confidence for U and V values
     uv_confidence: DensePoseUVConfidenceConfig
-    # segmentation confidence
     segm_confidence: DensePoseSegmConfidenceConfig
 
     @staticmethod
     def from_cfg(cfg: CfgNode) -> "DensePoseConfidenceModelConfig":
+        head = cfg.MODEL.ROI_DENSEPOSE_HEAD
         return DensePoseConfidenceModelConfig(
             uv_confidence=DensePoseUVConfidenceConfig(
-                enabled=cfg.MODEL.ROI_DENSEPOSE_HEAD.UV_CONFIDENCE.ENABLED,
-                epsilon=cfg.MODEL.ROI_DENSEPOSE_HEAD.UV_CONFIDENCE.EPSILON,
-                type=DensePoseUVConfidenceType(cfg.MODEL.ROI_DENSEPOSE_HEAD.UV_CONFIDENCE.TYPE),
+                enabled=head.UV_CONFIDENCE.ENABLED,
+                epsilon=head.UV_CONFIDENCE.EPSILON,
+                type=DensePoseUVConfidenceType(head.UV_CONFIDENCE.TYPE),
             ),
             segm_confidence=DensePoseSegmConfidenceConfig(
-                enabled=cfg.MODEL.ROI_DENSEPOSE_HEAD.SEGM_CONFIDENCE.ENABLED,
-                epsilon=cfg.MODEL.ROI_DENSEPOSE_HEAD.SEGM_CONFIDENCE.EPSILON,
+                enabled=head.SEGM_CONFIDENCE.ENABLED,
+                epsilon=head.SEGM_CONFIDENCE.EPSILON,
             ),
         )

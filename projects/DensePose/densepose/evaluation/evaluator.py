@@ -1,8 +1,4 @@
-# -*- coding: utf-8 -*-
 # Copyright (c) Facebook, Inc. and its affiliates.
-
-# pyre-unsafe
-
 import contextlib
 import copy
 import io
@@ -17,21 +13,20 @@ import torch
 from pycocotools.coco import COCO
 from tabulate import tabulate
 
-from detectron2.config import CfgNode
-from detectron2.data import MetadataCatalog
-from detectron2.evaluation import DatasetEvaluator
-from detectron2.structures import BoxMode
+from detectron2.config.config import CfgNode
+from detectron2.data.catalog import MetadataCatalog
+from detectron2.evaluation.evaluator import DatasetEvaluator
+from detectron2.structures.boxes import BoxMode
 from detectron2.utils.comm import gather, get_rank, is_main_process, synchronize
 from detectron2.utils.file_io import PathManager
 from detectron2.utils.logger import create_small_table
 
-from densepose.converters import ToChartResultConverter, ToMaskConverter
+from densepose.converters.to_chart_result import ToChartResultConverter
+from densepose.converters.to_mask import ToMaskConverter
 from densepose.data.datasets.coco import maybe_filter_and_map_categories_cocoapi
-from densepose.structures import (
-    DensePoseChartPredictorOutput,
-    DensePoseEmbeddingPredictorOutput,
-    quantize_densepose_chart_result,
-)
+from densepose.structures.chart import DensePoseChartPredictorOutput
+from densepose.structures.chart_result import quantize_densepose_chart_result
+from densepose.structures.cse import DensePoseEmbeddingPredictorOutput
 
 from .densepose_coco_evaluation import DensePoseCocoEval, DensePoseEvalMode
 from .mesh_alignment_evaluator import MeshAlignmentEvaluator
@@ -57,6 +52,7 @@ class DensePoseCOCOEvaluator(DatasetEvaluator):
         should_evaluate_mesh_alignment: bool = False,
         mesh_alignment_mesh_names: Optional[List[str]] = None,
     ):
+        """With a storage, predictions refer to the raw outputs kept there."""
         self._embedder = embedder
         self._distributed = distributed
         self._output_dir = output_dir
@@ -69,9 +65,7 @@ class DensePoseCOCOEvaluator(DatasetEvaluator):
         ), "Mesh alignment evaluation is activated, but no vertex embedder provided!"
         if should_evaluate_mesh_alignment:
             self._mesh_alignment_evaluator = MeshAlignmentEvaluator(
-                # pyrefly: ignore [bad-argument-type]
-                embedder,
-                mesh_alignment_mesh_names,
+                embedder, mesh_alignment_mesh_names
             )
 
         self._cpu_device = torch.device("cpu")
@@ -88,20 +82,11 @@ class DensePoseCOCOEvaluator(DatasetEvaluator):
         self._predictions = []
 
     def process(self, inputs, outputs):
-        """
-        Args:
-            inputs: the inputs to a COCO model (e.g., GeneralizedRCNN).
-                It is a list of dict. Each dict corresponds to an image and
-                contains keys like "height", "width", "file_name", "image_id".
-            outputs: the outputs of a COCO model. It is a list of dicts with key
-                "instances" that contains :class:`Instances`.
-                The :class:`Instances` object needs to have `densepose` field.
-        """
         for input, output in zip(inputs, outputs):
             instances = output["instances"].to(self._cpu_device)
             if not instances.has("pred_densepose"):
                 continue
-            prediction_list = prediction_to_dict(
+            predictions = prediction_to_dict(
                 instances,
                 input["image_id"],
                 self._embedder,
@@ -109,22 +94,16 @@ class DensePoseCOCOEvaluator(DatasetEvaluator):
                 self._storage is not None,
             )
             if self._storage is not None:
-                for prediction_dict in prediction_list:
-                    dict_to_store = {}
-                    for field_name in self._storage.data_schema:
-                        dict_to_store[field_name] = prediction_dict[field_name]
-                    record_id = self._storage.put(dict_to_store)
-                    prediction_dict["record_id"] = record_id
-                    prediction_dict["rank"] = get_rank()
-                    for field_name in self._storage.data_schema:
-                        del prediction_dict[field_name]
-            self._predictions.extend(prediction_list)
+                for prediction in predictions:
+                    fields = {name: prediction.pop(name) for name in self._storage.data_schema}
+                    prediction["record_id"] = self._storage.put(fields)
+                    prediction["rank"] = get_rank()
+            self._predictions.extend(predictions)
 
     def evaluate(self, img_ids=None):
         if self._distributed:
             synchronize()
-            predictions = gather(self._predictions)
-            predictions = list(itertools.chain(*predictions))
+            predictions = list(itertools.chain(*gather(self._predictions)))
         else:
             predictions = self._predictions
 
@@ -135,10 +114,6 @@ class DensePoseCOCOEvaluator(DatasetEvaluator):
         return copy.deepcopy(self._eval_predictions(predictions, multi_storage, img_ids))
 
     def _eval_predictions(self, predictions, multi_storage=None, img_ids=None):
-        """
-        Evaluate predictions on densepose.
-        Return results with the metrics of the tasks.
-        """
         self._logger.info("Preparing results for COCO format ...")
 
         if self._output_dir:
@@ -149,18 +124,17 @@ class DensePoseCOCOEvaluator(DatasetEvaluator):
 
         self._logger.info("Evaluating predictions ...")
         res = OrderedDict()
-        results_gps, results_gpsm, results_segm = _evaluate_predictions_on_coco(
-            self._coco_api,
-            predictions,
-            multi_storage,
-            self._embedder,
-            class_names=self._metadata.get("thing_classes"),
-            min_threshold=self._min_threshold,
-            img_ids=img_ids,
+        res["densepose_gps"], res["densepose_gpsm"], res["densepose_segm"] = (
+            _evaluate_predictions_on_coco(
+                self._coco_api,
+                predictions,
+                multi_storage,
+                self._embedder,
+                class_names=self._metadata.get("thing_classes"),
+                min_threshold=self._min_threshold,
+                img_ids=img_ids,
+            )
         )
-        res["densepose_gps"] = results_gps
-        res["densepose_gpsm"] = results_gpsm
-        res["densepose_segm"] = results_segm
         if self._should_evaluate_mesh_alignment:
             res["densepose_mesh_alignment"] = self._evaluate_mesh_alignment()
         return res
@@ -168,48 +142,36 @@ class DensePoseCOCOEvaluator(DatasetEvaluator):
     def _evaluate_mesh_alignment(self):
         self._logger.info("Mesh alignment evaluation ...")
         mean_ge, mean_gps, per_mesh_metrics = self._mesh_alignment_evaluator.evaluate()
-        results = {
-            "GE": mean_ge * 100,
-            "GPS": mean_gps * 100,
-        }
+        results = {"GE": mean_ge * 100, "GPS": mean_gps * 100}
         mesh_names = set()
-        for metric_name in per_mesh_metrics:
-            for mesh_name, value in per_mesh_metrics[metric_name].items():
+        for metric_name, per_mesh in per_mesh_metrics.items():
+            for mesh_name, value in per_mesh.items():
                 results[f"{metric_name}-{mesh_name}"] = value * 100
                 mesh_names.add(mesh_name)
         self._print_mesh_alignment_results(results, mesh_names)
         return results
 
     def _print_mesh_alignment_results(self, results: Dict[str, float], mesh_names: Iterable[str]):
+        def log_row(title, key_suffix=""):
+            ge, gps = (
+                f"{results[key]:.4f}" if key in results else " "
+                for key in ("GE" + key_suffix, "GPS" + key_suffix)
+            )
+            self._logger.info(f"| {title:13s} | {ge:7s} | {gps:7s} |")
+
         self._logger.info("Evaluation results for densepose, mesh alignment:")
         self._logger.info(f'| {"Mesh":13s} | {"GErr":7s} | {"GPS":7s} |')
         self._logger.info("| :-----------: | :-----: | :-----: |")
         for mesh_name in mesh_names:
-            ge_key = f"GE-{mesh_name}"
-            ge_str = f"{results[ge_key]:.4f}" if ge_key in results else " "
-            gps_key = f"GPS-{mesh_name}"
-            gps_str = f"{results[gps_key]:.4f}" if gps_key in results else " "
-            self._logger.info(f"| {mesh_name:13s} | {ge_str:7s} | {gps_str:7s} |")
+            log_row(mesh_name, f"-{mesh_name}")
         self._logger.info("| :-------------------------------: |")
-        ge_key = "GE"
-        ge_str = f"{results[ge_key]:.4f}" if ge_key in results else " "
-        gps_key = "GPS"
-        gps_str = f"{results[gps_key]:.4f}" if gps_key in results else " "
-        self._logger.info(f'| {"MEAN":13s} | {ge_str:7s} | {gps_str:7s} |')
+        log_row("MEAN")
 
 
 def prediction_to_dict(instances, img_id, embedder, class_to_mesh_name, use_storage):
-    """
-    Args:
-        instances (Instances): the output of the model
-        img_id (str): the image id in COCO
-
-    Returns:
-        list[dict]: the results in densepose evaluation format
-    """
     scores = instances.scores.tolist()
     classes = instances.pred_classes.tolist()
-    raw_boxes_xywh = BoxMode.convert(
+    boxes_xywh = BoxMode.convert(
         instances.pred_boxes.tensor.clone(), BoxMode.XYXY_ABS, BoxMode.XYWH_ABS
     )
 
@@ -218,74 +180,54 @@ def prediction_to_dict(instances, img_id, embedder, class_to_mesh_name, use_stor
             instances, embedder, class_to_mesh_name, use_storage
         )
     elif isinstance(instances.pred_densepose, DensePoseChartPredictorOutput):
-        if not use_storage:
-            results_densepose = densepose_chart_predictions_to_dict(instances)
-        else:
+        if use_storage:
             results_densepose = densepose_chart_predictions_to_storage_dict(instances)
+        else:
+            results_densepose = densepose_chart_predictions_to_dict(instances)
 
-    results = []
-    for k in range(len(instances)):
-        result = {
+    return [
+        {
             "image_id": img_id,
             "category_id": classes[k],
-            "bbox": raw_boxes_xywh[k].tolist(),
+            "bbox": boxes_xywh[k].tolist(),
             "score": scores[k],
+            **results_densepose[k],
         }
-        results.append({**result, **results_densepose[k]})
-    return results
+        for k in range(len(instances))
+    ]
 
 
 def densepose_chart_predictions_to_dict(instances):
     segmentations = ToMaskConverter.convert(
         instances.pred_densepose, instances.pred_boxes, instances.image_size
     )
-
     results = []
     for k in range(len(instances)):
-        densepose_results_quantized = quantize_densepose_chart_result(
+        quantized = quantize_densepose_chart_result(
             ToChartResultConverter.convert(instances.pred_densepose[k], instances.pred_boxes[k])
         )
-        densepose_results_quantized.labels_uv_uint8 = (
-            densepose_results_quantized.labels_uv_uint8.cpu()
+        quantized.labels_uv_uint8 = quantized.labels_uv_uint8.cpu()
+        segmentation = mask_utils.encode(
+            np.require(segmentations.tensor[k].numpy(), dtype=np.uint8, requirements=["F"])
         )
-        segmentation = segmentations.tensor[k]
-        segmentation_encoded = mask_utils.encode(
-            np.require(segmentation.numpy(), dtype=np.uint8, requirements=["F"])
-        )
-        segmentation_encoded["counts"] = segmentation_encoded["counts"].decode("utf-8")
-        result = {
-            "densepose": densepose_results_quantized,
-            "segmentation": segmentation_encoded,
-        }
-        results.append(result)
+        segmentation["counts"] = segmentation["counts"].decode("utf-8")
+        results.append({"densepose": quantized, "segmentation": segmentation})
     return results
+
+
+def _raw_outputs_to_dicts(instances, names):
+    return [
+        {name: getattr(instances.pred_densepose[k], name)[0].cpu() for name in names}
+        for k in range(len(instances))
+    ]
 
 
 def densepose_chart_predictions_to_storage_dict(instances):
-    results = []
-    for k in range(len(instances)):
-        densepose_predictor_output = instances.pred_densepose[k]
-        result = {
-            "coarse_segm": densepose_predictor_output.coarse_segm.squeeze(0).cpu(),
-            "fine_segm": densepose_predictor_output.fine_segm.squeeze(0).cpu(),
-            "u": densepose_predictor_output.u.squeeze(0).cpu(),
-            "v": densepose_predictor_output.v.squeeze(0).cpu(),
-        }
-        results.append(result)
-    return results
+    return _raw_outputs_to_dicts(instances, ("coarse_segm", "fine_segm", "u", "v"))
 
 
 def densepose_cse_predictions_to_dict(instances, embedder, class_to_mesh_name, use_storage):
-    results = []
-    for k in range(len(instances)):
-        cse = instances.pred_densepose[k]
-        results.append(
-            {
-                "coarse_segm": cse.coarse_segm[0].cpu(),
-                "embedding": cse.embedding[0].cpu(),
-            }
-        )
-    return results
+    return _raw_outputs_to_dicts(instances, ("coarse_segm", "embedding"))
 
 
 def _evaluate_predictions_on_coco(
@@ -297,41 +239,41 @@ def _evaluate_predictions_on_coco(
     min_threshold: float = 0.5,
     img_ids=None,
 ):
+    """Returns the metrics of the modes GPS, GPSm and IoU, in this order."""
     logger = logging.getLogger(__name__)
 
     densepose_metrics = _get_densepose_metrics(min_threshold)
     if len(coco_results) == 0:  # cocoapi does not handle empty results very well
         logger.warn("No predictions from the model! Set scores to -1")
-        results_gps = {metric: -1 for metric in densepose_metrics}
-        results_gpsm = {metric: -1 for metric in densepose_metrics}
-        results_segm = {metric: -1 for metric in densepose_metrics}
-        return results_gps, results_gpsm, results_segm
+        return tuple({metric: -1 for metric in densepose_metrics} for _ in range(3))
 
     coco_dt = coco_gt.loadRes(coco_results)
-
-    results = []
-    for eval_mode_name in ["GPS", "GPSM", "IOU"]:
-        eval_mode = getattr(DensePoseEvalMode, eval_mode_name)
-        coco_eval = DensePoseCocoEval(
-            coco_gt, coco_dt, "densepose", multi_storage, embedder, dpEvalMode=eval_mode
+    return [
+        _derive_results_from_coco_eval(
+            DensePoseCocoEval(
+                coco_gt,
+                coco_dt,
+                "densepose",
+                multi_storage,
+                embedder,
+                dpEvalMode=getattr(DensePoseEvalMode, eval_mode_name),
+            ),
+            eval_mode_name,
+            densepose_metrics,
+            class_names,
+            min_threshold,
+            img_ids,
         )
-        result = _derive_results_from_coco_eval(
-            coco_eval, eval_mode_name, densepose_metrics, class_names, min_threshold, img_ids
-        )
-        results.append(result)
-    return results
+        for eval_mode_name in ["GPS", "GPSM", "IOU"]
+    ]
 
 
 def _get_densepose_metrics(min_threshold: float = 0.5):
     metrics = ["AP"]
-    if min_threshold <= 0.201:
-        metrics += ["AP20"]
-    if min_threshold <= 0.301:
-        metrics += ["AP30"]
-    if min_threshold <= 0.401:
-        metrics += ["AP40"]
-    metrics.extend(["AP50", "AP75", "APm", "APl", "AR", "AR50", "AR75", "ARm", "ARl"])
-    return metrics
+    for name, max_threshold in (("AP20", 0.201), ("AP30", 0.301), ("AP40", 0.401)):
+        if min_threshold <= max_threshold:
+            metrics.append(name)
+    return metrics + ["AP50", "AP75", "APm", "APl", "AR", "AR50", "AR75", "ARm", "ARl"]
 
 
 def _derive_results_from_coco_eval(
@@ -354,27 +296,21 @@ def _derive_results_from_coco_eval(
     if class_names is None or len(class_names) <= 1:
         return results
 
-    # Compute per-category AP, the same way as it is done in D2
-    # (see detectron2/evaluation/coco_evaluation.py):
-    precisions = coco_eval.eval["precision"]
     # precision has dims (iou, recall, cls, area range, max dets)
+    precisions = coco_eval.eval["precision"]
     assert len(class_names) == precisions.shape[2]
 
     results_per_category = []
     for idx, name in enumerate(class_names):
-        # area range index 0: all area ranges
-        # max dets index -1: typically 100 per image
         precision = precisions[:, :, idx, 0, -1]
         precision = precision[precision > -1]
         ap = np.mean(precision) if precision.size else float("nan")
         results_per_category.append((f"{name}", float(ap * 100)))
 
-    # tabulate it
     n_cols = min(6, len(results_per_category) * 2)
     results_flatten = list(itertools.chain(*results_per_category))
-    results_2d = itertools.zip_longest(*[results_flatten[i::n_cols] for i in range(n_cols)])
     table = tabulate(
-        results_2d,
+        itertools.zip_longest(*[results_flatten[i::n_cols] for i in range(n_cols)]),
         tablefmt="pipe",
         floatfmt=".3f",
         headers=["category", "AP"] * (n_cols // 2),
@@ -391,40 +327,23 @@ def build_densepose_evaluator_storage(cfg: CfgNode, output_folder: str):
     if storage_spec == "none":
         return None
     evaluator_type = cfg.DENSEPOSE_EVALUATION.TYPE
-    # common output tensor sizes
-    hout = cfg.MODEL.ROI_DENSEPOSE_HEAD.HEATMAP_SIZE
-    wout = cfg.MODEL.ROI_DENSEPOSE_HEAD.HEATMAP_SIZE
-    n_csc = cfg.MODEL.ROI_DENSEPOSE_HEAD.NUM_COARSE_SEGM_CHANNELS
-    # specific output tensors
+    head_cfg = cfg.MODEL.ROI_DENSEPOSE_HEAD
+    size = (head_cfg.HEATMAP_SIZE, head_cfg.HEATMAP_SIZE)
+    channels = {"coarse_segm": head_cfg.NUM_COARSE_SEGM_CHANNELS}
     if evaluator_type == "iuv":
-        n_fsc = cfg.MODEL.ROI_DENSEPOSE_HEAD.NUM_PATCHES + 1
-        schema = {
-            # pyrefly: ignore [bad-argument-type]
-            "coarse_segm": SizeData(dtype="float32", shape=(n_csc, hout, wout)),
-            # pyrefly: ignore [bad-argument-type]
-            "fine_segm": SizeData(dtype="float32", shape=(n_fsc, hout, wout)),
-            # pyrefly: ignore [bad-argument-type]
-            "u": SizeData(dtype="float32", shape=(n_fsc, hout, wout)),
-            # pyrefly: ignore [bad-argument-type]
-            "v": SizeData(dtype="float32", shape=(n_fsc, hout, wout)),
-        }
+        channels.update(dict.fromkeys(("fine_segm", "u", "v"), head_cfg.NUM_PATCHES + 1))
     elif evaluator_type == "cse":
-        embed_size = cfg.MODEL.ROI_DENSEPOSE_HEAD.CSE.EMBED_SIZE
-        schema = {
-            # pyrefly: ignore [bad-argument-type]
-            "coarse_segm": SizeData(dtype="float32", shape=(n_csc, hout, wout)),
-            # pyrefly: ignore [bad-argument-type]
-            "embedding": SizeData(dtype="float32", shape=(embed_size, hout, wout)),
-        }
+        channels["embedding"] = head_cfg.CSE.EMBED_SIZE
     else:
         raise ValueError(f"Unknown evaluator type: {evaluator_type}")
-    # storage types
+    schema = {
+        name: SizeData(dtype="float32", shape=(n_channels, *size))
+        for name, n_channels in channels.items()
+    }
     if storage_spec == "ram":
-        storage = SingleProcessRamTensorStorage(schema, io.BytesIO())
-    elif storage_spec == "file":
+        return SingleProcessRamTensorStorage(schema, io.BytesIO())
+    if storage_spec == "file":
         fpath = os.path.join(output_folder, f"DensePoseEvaluatorStorage.{get_rank()}.bin")
         PathManager.mkdirs(output_folder)
-        storage = SingleProcessFileTensorStorage(schema, fpath, "wb")
-    else:
-        raise ValueError(f"Unknown storage specification: {storage_spec}")
-    return storage
+        return SingleProcessFileTensorStorage(schema, fpath, "wb")
+    raise ValueError(f"Unknown storage specification: {storage_spec}")

@@ -12,62 +12,45 @@ from torch._C import ListType
 from torch.onnx import register_custom_op_symbolic
 
 from detectron2 import model_zoo
-from detectron2.config import CfgNode, LazyConfig, instantiate
-from detectron2.data import DatasetCatalog
+from detectron2.config import CfgNode
+from detectron2.config.lazy import LazyConfig
+from detectron2.config.instantiate import instantiate
+from detectron2.data.catalog import DatasetCatalog
 from detectron2.data.detection_utils import read_image
 from detectron2.modeling import build_model
-from detectron2.structures import Boxes, Instances, ROIMasks
+from detectron2.structures.boxes import Boxes
+from detectron2.structures import Instances, ROIMasks
 from detectron2.utils.file_io import PathManager
 from detectron2.utils.torch_version_utils import min_torch_version
 
-
-"""
-Internal utilities for tests. Don't use except for writing tests.
-"""
+# Helpers for tests only.
 
 
 def get_model_no_weights(config_path):
-    """
-    Like model_zoo.get, but do not load any weights (even pretrained)
-    """
     cfg = model_zoo.get_config(config_path)
     if isinstance(cfg, CfgNode):
         if not torch.cuda.is_available():
             cfg.MODEL.DEVICE = "cpu"
         return build_model(cfg)
-    else:
-        return instantiate(cfg.model)
+    return instantiate(cfg.model)
 
 
 def random_boxes(num_boxes, max_coord=100, device="cpu"):
-    """
-    Create a random Nx4 boxes tensor, with coordinates < max_coord.
-    """
+    """Returns an Nx4 tensor of XYXY boxes with coordinates < max_coord and sides >= 1."""
     boxes = torch.rand(num_boxes, 4, device=device) * (max_coord * 0.5)
-    boxes.clamp_(min=1.0)  # tiny boxes cause numerical instability in box regression
-    # Note: the implementation of this function in torchvision is:
-    # boxes[:, 2:] += torch.rand(N, 2) * 100
-    # but it does not guarantee non-negative widths/heights constraints:
-    # boxes[:, 2] >= boxes[:, 0] and boxes[:, 3] >= boxes[:, 1]:
+    boxes.clamp_(min=1.0)  # tiny boxes make box regression numerically unstable
     boxes[:, 2:] += boxes[:, :2]
     return boxes
 
 
 def get_sample_coco_image(tensor=True):
-    """
-    Args:
-        tensor (bool): if True, returns 3xHxW tensor.
-            else, returns a HxWx3 numpy array.
-
-    Returns:
-        an image, in BGR color.
-    """
+    """Returns a BGR image: a 3xHxW tensor, or an HxWx3 array if not `tensor`."""
     try:
         file_name = DatasetCatalog.get("coco_2017_val_100")[0]["file_name"]
         if not PathManager.exists(file_name):
             raise FileNotFoundError()
     except IOError:
-        # for public CI to run
+        # Without the dataset the image is downloaded.
         file_name = PathManager.get_local_path(
             "http://images.cocodataset.org/train2017/000000000009.jpg"
         )
@@ -78,9 +61,6 @@ def get_sample_coco_image(tensor=True):
 
 
 def convert_scripted_instances(instances):
-    """
-    Convert a scripted Instances object to a regular :class:`Instances` object
-    """
     assert hasattr(
         instances, "image_size"
     ), f"Expect an Instances object, but got {type(instances)}!"
@@ -93,21 +73,13 @@ def convert_scripted_instances(instances):
 
 
 def assert_instances_allclose(input, other, *, rtol=1e-5, msg="", size_as_tensor=False):
-    """
-    Args:
-        input, other (Instances):
-        size_as_tensor: compare image_size of the Instances as tensors (instead of tuples).
-             Useful for comparing outputs of tracing.
-    """
+    """`size_as_tensor` compares the image sizes as tensors, as the outputs of tracing need."""
     if not isinstance(input, Instances):
         input = convert_scripted_instances(input)
     if not isinstance(other, Instances):
         other = convert_scripted_instances(other)
 
-    if not msg:
-        msg = "Two Instances are different! "
-    else:
-        msg = msg.rstrip() + " "
+    msg = msg.rstrip() + " " if msg else "Two Instances are different! "
 
     size_error_msg = msg + f"image_size is {input.image_size} vs. {other.image_size}!"
     if size_as_tensor:
@@ -123,7 +95,7 @@ def assert_instances_allclose(input, other, *, rtol=1e-5, msg="", size_as_tensor
     for f in fields:
         val1, val2 = input.get(f), other.get(f)
         if isinstance(val1, (Boxes, ROIMasks)):
-            # boxes in the range of O(100) and can have a larger tolerance
+            # Box coordinates are O(100), which allows a larger tolerance.
             assert torch.allclose(val1.tensor, val2.tensor, atol=100 * rtol), (
                 msg + f"Field {f} differs too much!"
             )
@@ -140,10 +112,6 @@ def assert_instances_allclose(input, other, *, rtol=1e-5, msg="", size_as_tensor
 
 
 def reload_script_model(module):
-    """
-    Save a jit module and load it back.
-    Similar to the `getExportImportCopy` function in torch/testing/
-    """
     buffer = io.BytesIO()
     torch.jit.save(module, buffer)
     buffer.seek(0)
@@ -151,11 +119,6 @@ def reload_script_model(module):
 
 
 def reload_lazy_config(cfg):
-    """
-    Save an object by LazyConfig.save and load it back.
-    This is used to test that a config still works the same after
-    serialization/deserialization.
-    """
     with tempfile.TemporaryDirectory(prefix="detectron2") as d:
         fname = os.path.join(d, "d2_cfg_test.yaml")
         LazyConfig.save(cfg, fname)
@@ -163,17 +126,10 @@ def reload_lazy_config(cfg):
 
 
 def has_dynamic_axes(onnx_model):
-    """
-    Return True when all ONNX input/output have only dynamic axes for all ranks
-    """
     return all(
         not dim.dim_param.isnumeric()
-        for inp in onnx_model.graph.input
-        for dim in inp.type.tensor_type.shape.dim
-    ) and all(
-        not dim.dim_param.isnumeric()
-        for out in onnx_model.graph.output
-        for dim in out.type.tensor_type.shape.dim
+        for value in [*onnx_model.graph.input, *onnx_model.graph.output]
+        for dim in value.type.tensor_type.shape.dim
     )
 
 
@@ -181,9 +137,8 @@ def register_custom_op_onnx_export(
     opname: str, symbolic_fn: Callable, opset_version: int, min_version: str
 ) -> None:
     """
-    Register `symbolic_fn` as PyTorch's symbolic `opname`-`opset_version` for ONNX export.
-    The registration is performed only when current PyTorch's version is < `min_version.`
-    IMPORTANT: symbolic must be manually unregistered after the caller function returns
+    Registers `symbolic_fn` as the ONNX symbolic `opname`-`opset_version`, only when
+    PyTorch is older than `min_version`. The caller has to unregister it afterwards.
     """
     if min_torch_version(min_version):
         return
@@ -191,67 +146,52 @@ def register_custom_op_onnx_export(
     print(f"_register_custom_op_onnx_export({opname}, {opset_version}) succeeded.")
 
 
+def _unregister_custom_op_symbolic(symbolic_name, opset_version):
+    """torch.onnx.unregister_custom_op_symbolic for PyTorch < 1.10, which has none."""
+    import torch.onnx.symbolic_registry as sym_registry
+    from torch.onnx.symbolic_helper import _onnx_main_opset, _onnx_stable_opsets
+
+    try:
+        from torch.onnx.utils import get_ns_op_name_from_custom_op
+
+        ns, op_name = get_ns_op_name_from_custom_op(symbolic_name)
+    except ImportError as import_error:
+        if not re.match(r"^[a-zA-Z0-9-_]*::[a-zA-Z-_]+[a-zA-Z0-9-_]*$", symbolic_name):
+            raise ValueError(
+                f"Invalid symbolic name {symbolic_name}. Must be `domain::name`"
+            ) from import_error
+        ns, op_name = symbolic_name.split("::")
+        if ns == "onnx":
+            raise ValueError(f"{ns} domain cannot be modified.") from import_error
+        if ns == "aten":
+            ns = ""
+
+    for ver in _onnx_stable_opsets + [_onnx_main_opset]:
+        if ver < opset_version:
+            continue
+        try:
+            sym_registry.unregister_op(op_name, ns, ver)
+        except AttributeError as attribute_error:
+            if not sym_registry.is_registered_op(op_name, ns, ver):
+                raise RuntimeError(f"The opname {op_name} is not registered.") from attribute_error
+            del sym_registry._registry[(ns, ver)][op_name]
+            if not sym_registry._registry[(ns, ver)]:
+                del sym_registry._registry[(ns, ver)]
+
+
 def unregister_custom_op_onnx_export(opname: str, opset_version: int, min_version: str) -> None:
     """
-    Unregister PyTorch's symbolic `opname`-`opset_version` for ONNX export.
-    The un-registration is performed only when PyTorch's version is < `min_version`
-    IMPORTANT: The symbolic must have been manually registered by the caller, otherwise
-               the incorrect symbolic may be unregistered instead.
+    Unregisters the ONNX symbolic `opname`-`opset_version`, only when PyTorch is older
+    than `min_version`. The caller must have registered it before.
     """
-
-    # TODO: _unregister_custom_op_symbolic is introduced PyTorch>=1.10
-    #       Remove after PyTorch 1.10+ is used by ALL detectron2's CI
     try:
-        from torch.onnx import unregister_custom_op_symbolic as _unregister_custom_op_symbolic
+        from torch.onnx import unregister_custom_op_symbolic
     except ImportError:
-
-        def _unregister_custom_op_symbolic(symbolic_name, opset_version):
-            import torch.onnx.symbolic_registry as sym_registry
-            from torch.onnx.symbolic_helper import _onnx_main_opset, _onnx_stable_opsets
-
-            def _get_ns_op_name_from_custom_op(symbolic_name):
-                try:
-                    from torch.onnx.utils import get_ns_op_name_from_custom_op
-
-                    ns, op_name = get_ns_op_name_from_custom_op(symbolic_name)
-                except ImportError as import_error:
-                    if not bool(
-                        re.match(r"^[a-zA-Z0-9-_]*::[a-zA-Z-_]+[a-zA-Z0-9-_]*$", symbolic_name)
-                    ):
-                        raise ValueError(
-                            f"Invalid symbolic name {symbolic_name}. Must be `domain::name`"
-                        ) from import_error
-
-                    ns, op_name = symbolic_name.split("::")
-                    if ns == "onnx":
-                        raise ValueError(f"{ns} domain cannot be modified.") from import_error
-
-                    if ns == "aten":
-                        ns = ""
-
-                return ns, op_name
-
-            def _unregister_op(opname: str, domain: str, version: int):
-                try:
-                    sym_registry.unregister_op(op_name, ns, ver)
-                except AttributeError as attribute_error:
-                    if sym_registry.is_registered_op(opname, domain, version):
-                        del sym_registry._registry[(domain, version)][opname]
-                        if not sym_registry._registry[(domain, version)]:
-                            del sym_registry._registry[(domain, version)]
-                    else:
-                        raise RuntimeError(
-                            f"The opname {opname} is not registered."
-                        ) from attribute_error
-
-            ns, op_name = _get_ns_op_name_from_custom_op(symbolic_name)
-            for ver in _onnx_stable_opsets + [_onnx_main_opset]:
-                if ver >= opset_version:
-                    _unregister_op(op_name, ns, ver)
+        unregister_custom_op_symbolic = _unregister_custom_op_symbolic
 
     if min_torch_version(min_version):
         return
-    _unregister_custom_op_symbolic(opname, opset_version)
+    unregister_custom_op_symbolic(opname, opset_version)
     print(f"_unregister_custom_op_onnx_export({opname}, {opset_version}) succeeded.")
 
 
@@ -262,9 +202,7 @@ skipIfOnCPUCI = unittest.skipIf(
 
 
 def skipIfUnsupportedMinOpsetVersion(min_opset_version, current_opset_version=None):
-    """
-    Skips tests for ONNX Opset versions older than min_opset_version.
-    """
+    """Skips a test method when the opset version (self.opset_version, else the argument) is older."""
 
     def skip_dec(func):
         def wrapper(self):
@@ -285,97 +223,70 @@ def skipIfUnsupportedMinOpsetVersion(min_opset_version, current_opset_version=No
 
 
 def skipIfUnsupportedMinTorchVersion(min_version):
-    """
-    Skips tests for PyTorch versions older than min_version.
-    """
     reason = f"module 'torch' has __version__ {torch.__version__}" f", required is: {min_version}"
     return unittest.skipIf(not min_torch_version(min_version), reason)
 
 
-# TODO: Remove after PyTorch 1.11.1+ is used by detectron2's CI
 def _pytorch1111_symbolic_opset9_to(g, self, *args):
-    """aten::to() symbolic that must be used for testing with PyTorch < 1.11.1."""
+    """The symbolic of aten::to() for tests with PyTorch < 1.11.1."""
+    num_args = len(args)
 
-    def is_aten_to_device_only(args):
-        if len(args) == 4:
-            # aten::to(Tensor, Device, bool, bool, memory_format)
-            return (
-                args[0].node().kind() == "prim::device"
-                or args[0].type().isSubtypeOf(ListType.ofInts())
-                or (
-                    sym_help._is_value(args[0])
-                    and args[0].node().kind() == "onnx::Constant"
-                    and isinstance(args[0].node()["value"], str)
-                )
+    def const_dtype(idx):
+        return sym_help._get_const(args[idx], "i", "dtype")
+
+    # The overloads of aten::to by their number of arguments after the tensor:
+    #   4: (dtype | device | tensor, non_blocking, copy, memory_format)
+    #   5: (device, dtype, non_blocking, copy, memory_format)
+    #   6, 7: (dtype, layout, device, [pin_memory,] non_blocking, copy, memory_format)
+    # A dtype of None makes the call a cast of the device alone, which ONNX ignores.
+    if num_args == 4:
+        device_only = (
+            args[0].node().kind() == "prim::device"
+            or args[0].type().isSubtypeOf(ListType.ofInts())
+            or (
+                sym_help._is_value(args[0])
+                and args[0].node().kind() == "onnx::Constant"
+                and isinstance(args[0].node()["value"], str)
             )
-        elif len(args) == 5:
-            # aten::to(Tensor, Device, ScalarType, bool, bool, memory_format)
-            # When dtype is None, this is a aten::to(device) call
-            dtype = sym_help._get_const(args[1], "i", "dtype")
-            return dtype is None
-        elif len(args) in (6, 7):
-            # aten::to(Tensor, ScalarType, Layout, Device, bool, bool, memory_format)
-            # aten::to(Tensor, ScalarType, Layout, Device, bool, bool, bool, memory_format)
-            # When dtype is None, this is a aten::to(device) call
-            dtype = sym_help._get_const(args[0], "i", "dtype")
-            return dtype is None
-        return False
-
-    # ONNX doesn't have a concept of a device, so we ignore device-only casts
-    if is_aten_to_device_only(args):
+        )
+    elif num_args == 5:
+        device_only = const_dtype(1) is None
+    elif num_args in (6, 7):
+        device_only = const_dtype(0) is None
+    else:
+        return sym_help._onnx_unsupported("Unknown aten::to signature")
+    if device_only:
         return self
 
-    if len(args) == 4:
-        # TestONNXRuntime::test_ones_bool shows args[0] of aten::to can be onnx::Constant[Tensor]
-        # In this case, the constant value is a tensor not int,
-        # so sym_help._maybe_get_const(args[0], 'i') would not work.
+    if num_args == 4:
+        # args[0] can be an onnx::Constant that holds a tensor instead of an int.
         dtype = args[0]
         if sym_help._is_value(args[0]) and args[0].node().kind() == "onnx::Constant":
             tval = args[0].node()["value"]
             if isinstance(tval, torch.Tensor):
-                if len(tval.shape) == 0:
-                    tval = tval.item()
-                    dtype = int(tval)
-                else:
-                    dtype = tval
+                dtype = int(tval.item()) if len(tval.shape) == 0 else tval
 
         if sym_help._is_value(dtype) or isinstance(dtype, torch.Tensor):
-            # aten::to(Tensor, Tensor, bool, bool, memory_format)
             dtype = args[0].type().scalarType()
             return g.op("Cast", self, to_i=sym_help.cast_pytorch_to_onnx[dtype])
-        else:
-            # aten::to(Tensor, ScalarType, bool, bool, memory_format)
-            # memory_format is ignored
-            return g.op("Cast", self, to_i=sym_help.scalar_type_to_onnx[dtype])
-    elif len(args) == 5:
-        # aten::to(Tensor, Device, ScalarType, bool, bool, memory_format)
-        dtype = sym_help._get_const(args[1], "i", "dtype")
-        # memory_format is ignored
-        return g.op("Cast", self, to_i=sym_help.scalar_type_to_onnx[dtype])
-    elif len(args) == 6:
-        # aten::to(Tensor, ScalarType, Layout, Device, bool, bool, memory_format)
-        dtype = sym_help._get_const(args[0], "i", "dtype")
-        # Layout, device and memory_format are ignored
-        return g.op("Cast", self, to_i=sym_help.scalar_type_to_onnx[dtype])
-    elif len(args) == 7:
-        # aten::to(Tensor, ScalarType, Layout, Device, bool, bool, bool, memory_format)
-        dtype = sym_help._get_const(args[0], "i", "dtype")
-        # Layout, device and memory_format are ignored
-        return g.op("Cast", self, to_i=sym_help.scalar_type_to_onnx[dtype])
     else:
-        return sym_help._onnx_unsupported("Unknown aten::to signature")
+        dtype = const_dtype(1 if num_args == 5 else 0)
+    return g.op("Cast", self, to_i=sym_help.scalar_type_to_onnx[dtype])
 
 
-# TODO: Remove after PyTorch 1.11.1+ is used by detectron2's CI
 def _pytorch1111_symbolic_opset9_repeat_interleave(g, self, repeats, dim=None, output_size=None):
-
-    # from torch.onnx.symbolic_helper import ScalarType
+    """The symbolic of aten::repeat_interleave() for tests with PyTorch < 1.11.1."""
     from torch.onnx.symbolic_opset9 import expand, unsqueeze
 
+    def long_constant(values):
+        return g.op("Constant", value_t=torch.LongTensor(values))
+
+    def unsupported(msg):
+        return sym_help._onnx_opset_unsupported_detailed("repeat_interleave", 9, 13, msg)
+
     input = self
-    # if dim is None flatten
-    # By default, use the flattened input array, and return a flat output array
     if sym_help._is_none(dim):
+        # Without dim the input is flattened and the output is flat.
         input = sym_help._reshape_helper(g, self, g.op("Constant", value_t=torch.tensor([-1])))
         dim = 0
     else:
@@ -384,52 +295,34 @@ def _pytorch1111_symbolic_opset9_repeat_interleave(g, self, repeats, dim=None, o
     repeats_dim = sym_help._get_tensor_rank(repeats)
     repeats_sizes = sym_help._get_tensor_sizes(repeats)
     input_sizes = sym_help._get_tensor_sizes(input)
-    if repeats_dim is None:
-        raise RuntimeError(
-            "Unsupported: ONNX export of repeat_interleave for unknown " "repeats rank."
-        )
-    if repeats_sizes is None:
-        raise RuntimeError(
-            "Unsupported: ONNX export of repeat_interleave for unknown " "repeats size."
-        )
-    if input_sizes is None:
-        raise RuntimeError(
-            "Unsupported: ONNX export of repeat_interleave for unknown " "input size."
-        )
+    for value, name in (
+        (repeats_dim, "repeats rank"),
+        (repeats_sizes, "repeats size"),
+        (input_sizes, "input size"),
+    ):
+        if value is None:
+            raise RuntimeError(
+                f"Unsupported: ONNX export of repeat_interleave for unknown {name}."
+            )
 
     input_sizes_temp = input_sizes.copy()
     for idx, input_size in enumerate(input_sizes):
         if input_size is None:
             input_sizes[idx], input_sizes_temp[idx] = 0, -1
 
-    # Cases where repeats is an int or single value tensor
     if repeats_dim == 0 or (repeats_dim == 1 and repeats_sizes[0] == 1):
+        # An int or a tensor of one value.
         if not sym_help._is_tensor(repeats):
-            repeats = g.op("Constant", value_t=torch.LongTensor(repeats))
+            repeats = long_constant(repeats)
         if input_sizes[dim] == 0:
-            return sym_help._onnx_opset_unsupported_detailed(
-                "repeat_interleave",
-                9,
-                13,
-                "Unsupported along dimension with unknown input size",
-            )
-        else:
-            reps = input_sizes[dim]
-            repeats = expand(g, repeats, g.op("Constant", value_t=torch.tensor([reps])), None)
-
-    # Cases where repeats is a 1 dim Tensor
+            return unsupported("Unsupported along dimension with unknown input size")
+        reps = input_sizes[dim]
+        repeats = expand(g, repeats, g.op("Constant", value_t=torch.tensor([reps])), None)
     elif repeats_dim == 1:
         if input_sizes[dim] == 0:
-            return sym_help._onnx_opset_unsupported_detailed(
-                "repeat_interleave",
-                9,
-                13,
-                "Unsupported along dimension with unknown input size",
-            )
+            return unsupported("Unsupported along dimension with unknown input size")
         if repeats_sizes[0] is None:
-            return sym_help._onnx_opset_unsupported_detailed(
-                "repeat_interleave", 9, 13, "Unsupported for cases with dynamic repeats"
-            )
+            return unsupported("Unsupported for cases with dynamic repeats")
         assert (
             repeats_sizes[0] == input_sizes[dim]
         ), "repeats must have the same size as input along dim"
@@ -445,20 +338,16 @@ def _pytorch1111_symbolic_opset9_repeat_interleave(g, self, repeats, dim=None, o
     if isinstance(i_splits, torch._C.Value):
         i_splits = [i_splits]
     input_sizes[dim], input_sizes_temp[dim] = -1, 1
-    for idx, r_split in enumerate(r_splits):
-        i_split = unsqueeze(g, i_splits[idx], dim + 1)
-        r_concat = [
-            g.op("Constant", value_t=torch.LongTensor(input_sizes_temp[: dim + 1])),
+    for r_split, i_split in zip(r_splits, i_splits):
+        i_split = unsqueeze(g, i_split, dim + 1)
+        r_concat = g.op(
+            "Concat",
+            long_constant(input_sizes_temp[: dim + 1]),
             r_split,
-            g.op("Constant", value_t=torch.LongTensor(input_sizes_temp[dim + 1 :])),
-        ]
-        r_concat = g.op("Concat", *r_concat, axis_i=0)
-        i_split = expand(g, i_split, r_concat, None)
-        i_split = sym_help._reshape_helper(
-            g,
-            i_split,
-            g.op("Constant", value_t=torch.LongTensor(input_sizes)),
-            allowzero=0,
+            long_constant(input_sizes_temp[dim + 1 :]),
+            axis_i=0,
         )
+        i_split = expand(g, i_split, r_concat, None)
+        i_split = sym_help._reshape_helper(g, i_split, long_constant(input_sizes), allowzero=0)
         final_splits.append(i_split)
     return g.op("Concat", *final_splits, axis_i=dim)

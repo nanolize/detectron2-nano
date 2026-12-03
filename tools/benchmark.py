@@ -1,11 +1,5 @@
 #!/usr/bin/env python
 # Copyright (c) Facebook, Inc. and its affiliates.
-"""
-A script to benchmark builtin models.
-
-Note: this script has an extra dependency of psutil.
-"""
-
 import itertools
 import logging
 import psutil
@@ -15,14 +9,16 @@ from fvcore.common.timer import Timer
 from torch.nn.parallel import DistributedDataParallel
 
 from detectron2.checkpoint import DetectionCheckpointer
-from detectron2.config import LazyConfig, get_cfg, instantiate
-from detectron2.data import (
-    DatasetFromList,
-    build_detection_test_loader,
-    build_detection_train_loader,
-)
+from detectron2.config.lazy import LazyConfig
+from detectron2.config import get_cfg
+from detectron2.config.instantiate import instantiate
+from detectron2.data.common import DatasetFromList
+from detectron2.data.build import build_detection_test_loader, build_detection_train_loader
 from detectron2.data.benchmark import DataLoaderBenchmark
-from detectron2.engine import AMPTrainer, SimpleTrainer, default_argument_parser, hooks, launch
+from detectron2.engine.train_loop import AMPTrainer, SimpleTrainer
+from detectron2.engine.defaults import default_argument_parser
+from detectron2.engine import hooks
+from detectron2.engine.launch import launch
 from detectron2.modeling import build_model
 from detectron2.solver import build_optimizer
 from detectron2.utils import comm
@@ -37,7 +33,7 @@ def setup(args):
     if args.config_file.endswith(".yaml"):
         cfg = get_cfg()
         cfg.merge_from_file(args.config_file)
-        cfg.SOLVER.BASE_LR = 0.001  # Avoid NaNs. Not useful in this script anyway.
+        cfg.SOLVER.BASE_LR = 0.001  # avoids NaNs; the value is of no use here
         cfg.merge_from_list(args.opts)
         cfg.freeze()
     else:
@@ -52,11 +48,10 @@ def create_data_benchmark(cfg, args):
         dl_cfg = cfg.dataloader.train
         dl_cfg._target_ = DataLoaderBenchmark
         return instantiate(dl_cfg)
-    else:
-        kwargs = build_detection_train_loader.from_config(cfg)
-        kwargs.pop("aspect_ratio_grouping", None)
-        kwargs["_target_"] = DataLoaderBenchmark
-        return instantiate(kwargs)
+    kwargs = build_detection_train_loader.from_config(cfg)
+    kwargs.pop("aspect_ratio_grouping", None)
+    kwargs["_target_"] = DataLoaderBenchmark
+    return instantiate(kwargs)
 
 
 def RAM_msg():
@@ -72,14 +67,12 @@ def benchmark_data(args):
 
     benchmark = create_data_benchmark(cfg, args)
     benchmark.benchmark_distributed(250, 10)
-    # test for a few more rounds
     for k in range(10):
         logger.info(f"Iteration {k} " + RAM_msg())
         benchmark.benchmark_distributed(250, 1)
 
 
 def benchmark_data_advanced(args):
-    # benchmark dataloader with more details to help analyze performance bottleneck
     cfg = setup(args)
     benchmark = create_data_benchmark(cfg, args)
 
@@ -123,9 +116,7 @@ def benchmark_train(args):
             hooks.IterationTimer(),
             hooks.PeriodicWriter([CommonMetricPrinter(max_iter)]),
             hooks.TorchProfiler(
-                lambda trainer: trainer.iter == max_iter - 1,
-                cfg.OUTPUT_DIR,
-                save_tensorboard=True,
+                lambda trainer: trainer.iter == max_iter - 1, cfg.OUTPUT_DIR, save_tensorboard=True
             ),
         ]
     )
@@ -164,9 +155,7 @@ def benchmark_eval(args):
     max_iter = 300
     timer = Timer()
     with tqdm.tqdm(total=max_iter) as pbar:
-        for idx, d in enumerate(f()):
-            if idx == max_iter:
-                break
+        for d in itertools.islice(f(), max_iter):
             model(d)
             pbar.update()
     logger.info("{} iters in {} seconds.".format(max_iter, timer.seconds()))
@@ -181,30 +170,17 @@ def main() -> None:
     logger.info("Environment info:\n" + collect_env_info())
     if "data" in args.task:
         print("Initial " + RAM_msg())
-    if args.task == "data":
-        f = benchmark_data
-    if args.task == "data_advanced":
-        f = benchmark_data_advanced
-    elif args.task == "train":
-        """
-        Note: training speed may not be representative.
-        The training cost of a R-CNN model varies with the content of the data
-        and the quality of the model.
-        """
-        f = benchmark_train
-    elif args.task == "eval":
-        f = benchmark_eval
-        # only benchmark single-GPU inference.
+    if args.task == "eval":
+        # Inference is benchmarked on a single GPU only.
         assert args.num_gpus == 1 and args.num_machines == 1
-    launch(
-        f,
-        args.num_gpus,
-        args.num_machines,
-        args.machine_rank,
-        args.dist_url,
-        args=(args,),
-    )
+    f = {
+        "data": benchmark_data,
+        "data_advanced": benchmark_data_advanced,
+        "train": benchmark_train,
+        "eval": benchmark_eval,
+    }[args.task]
+    launch(f, args.num_gpus, args.num_machines, args.machine_rank, args.dist_url, args=(args,))
 
 
 if __name__ == "__main__":
-    main()  # pragma: no cover
+    main()

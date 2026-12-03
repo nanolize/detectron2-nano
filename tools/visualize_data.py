@@ -1,15 +1,14 @@
 #!/usr/bin/env python
-# Copyright (c) Facebook, Inc. and its affiliates.
 import argparse
 import os
 from itertools import chain
 import cv2
 import tqdm
 
-from detectron2.config import get_cfg
-from detectron2.data import DatasetCatalog, MetadataCatalog, build_detection_train_loader
+from detectron2.config.config import get_cfg
 from detectron2.data import detection_utils as utils
-from detectron2.data.build import filter_images_with_few_keypoints
+from detectron2.data.build import build_detection_train_loader, filter_images_with_few_keypoints
+from detectron2.data.catalog import DatasetCatalog, MetadataCatalog
 from detectron2.utils.logger import setup_logger
 from detectron2.utils.visualizer import Visualizer
 
@@ -65,23 +64,17 @@ def main() -> None:
             print("Saving to {} ...".format(filepath))
             vis.save(filepath)
 
-    scale = 1.0
     if args.source == "dataloader":
-        train_data_loader = build_detection_train_loader(cfg)
-        for batch in train_data_loader:
+        for batch in build_detection_train_loader(cfg):
             for per_image in batch:
-                # Pytorch tensor is in (C, H, W) format
                 img = per_image["image"].permute(1, 2, 0).cpu().detach().numpy()
                 img = utils.convert_image_to_rgb(img, cfg.INPUT.FORMAT)
-
-                visualizer = Visualizer(img, metadata=metadata, scale=scale)
-                target_fields = per_image["instances"].get_fields()
-                labels = [metadata.thing_classes[i] for i in target_fields["gt_classes"]]
-                vis = visualizer.overlay_instances(
-                    labels=labels,
-                    boxes=target_fields.get("gt_boxes", None),
-                    masks=target_fields.get("gt_masks", None),
-                    keypoints=target_fields.get("gt_keypoints", None),
+                fields = per_image["instances"].get_fields()
+                vis = Visualizer(img, metadata=metadata, scale=1.0).overlay_instances(
+                    labels=[metadata.thing_classes[i] for i in fields["gt_classes"]],
+                    boxes=fields.get("gt_boxes", None),
+                    masks=fields.get("gt_masks", None),
+                    keypoints=fields.get("gt_keypoints", None),
                 )
                 output(vis, str(per_image["image_id"]) + ".jpg")
     else:
@@ -90,8 +83,7 @@ def main() -> None:
             dicts = filter_images_with_few_keypoints(dicts, 1)
         for dic in tqdm.tqdm(dicts):
             img = utils.read_image(dic["file_name"], "RGB")
-            visualizer = Visualizer(img, metadata=metadata, scale=scale)
-            vis = visualizer.draw_dataset_dict(dic)
+            vis = Visualizer(img, metadata=metadata, scale=1.0).draw_dataset_dict(dic)
             output(vis, os.path.basename(dic["file_name"]))
 
 

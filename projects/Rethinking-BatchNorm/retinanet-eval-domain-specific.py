@@ -4,10 +4,11 @@ import sys
 import torch
 from fvcore.nn.precise_bn import update_bn_stats
 
-from detectron2.checkpoint import DetectionCheckpointer
-from detectron2.config import LazyConfig, instantiate
-from detectron2.evaluation import inference_on_dataset
-from detectron2.layers import CycleBatchNormList
+from detectron2.checkpoint.detection_checkpoint import DetectionCheckpointer
+from detectron2.config.instantiate import instantiate
+from detectron2.config.lazy import LazyConfig
+from detectron2.evaluation.evaluator import inference_on_dataset
+from detectron2.layers.batch_norm import CycleBatchNormList
 from detectron2.utils.events import EventStorage
 from detectron2.utils.logger import setup_logger
 

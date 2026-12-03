@@ -1,9 +1,11 @@
-from detectron2.config import LazyCall as L
-from detectron2.layers import ShapeSpec
+from detectron2.config.lazy import LazyCall as L
+from detectron2.layers.batch_norm import NaiveSyncBatchNorm
+from detectron2.layers.shape_spec import ShapeSpec
 from detectron2.modeling.box_regression import Box2BoxTransform
 from detectron2.modeling.matcher import Matcher
-from detectron2.modeling.roi_heads import FastRCNNOutputLayers, FastRCNNConvFCHead, CascadeROIHeads
-from detectron2.layers.batch_norm import NaiveSyncBatchNorm
+from detectron2.modeling.roi_heads.box_head import FastRCNNConvFCHead
+from detectron2.modeling.roi_heads.cascade_rcnn import CascadeROIHeads
+from detectron2.modeling.roi_heads.fast_rcnn import FastRCNNOutputLayers
 
 from .mask_rcnn_mvitv2_t_3x import model, dataloader, optimizer, lr_multiplier, train
 
@@ -38,11 +40,9 @@ model.roi_heads.update(
     ],
 )
 
-# Using NaiveSyncBatchNorm becase heads may have empty input. That is not supported by
-# torch.nn.SyncBatchNorm. We can remove this after
-# https://github.com/pytorch/pytorch/issues/36530 is fixed.
+# NaiveSyncBatchNorm, because the heads may get empty inputs, which torch.nn.SyncBatchNorm
+# does not support (https://github.com/pytorch/pytorch/issues/36530).
 model.roi_heads.mask_head.conv_norm = lambda c: NaiveSyncBatchNorm(c, stats_mode="N")
 
-# 2conv in RPN:
-# https://github.com/tensorflow/tpu/blob/b24729de804fdb751b06467d3dce0637fa652060/models/official/detection/modeling/architecture/heads.py#L95-L97  # noqa: E501, B950
+# 2conv in RPN
 model.proposal_generator.head.conv_dims = [-1, -1]

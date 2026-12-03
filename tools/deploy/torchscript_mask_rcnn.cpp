@@ -1,8 +1,7 @@
 // Copyright (c) Facebook, Inc. and its affiliates.
 // @lint-ignore-every CLANGTIDY
-// This is an example code that demonstrates how to run inference
-// with a torchscript format Mask R-CNN model exported by ./export_model.py
-// using export method=tracing, caffe2_tracing & scripting.
+// Example: inference with a Mask R-CNN TorchScript model that ./export_model.py
+// exported with the export method tracing, caffe2_tracing or scripting.
 
 #include <opencv2/opencv.hpp>
 #include <iostream>
@@ -19,62 +18,32 @@
 
 using namespace std;
 
-c10::IValue get_caffe2_tracing_inputs(cv::Mat& img, c10::Device device) {
-  const int height = img.rows;
-  const int width = img.cols;
-  // FPN models require divisibility of 32.
-  // Tracing mode does padding inside the graph, but caffe2_tracing does not.
-  assert(height % 32 == 0 && width % 32 == 0);
-  const int channels = 3;
-
-  auto input =
-      torch::from_blob(img.data, {1, height, width, channels}, torch::kUInt8);
-  // NHWC to NCHW
-  input = input.to(device, torch::kFloat).permute({0, 3, 1, 2}).contiguous();
-
-  std::array<float, 3> im_info_data{height * 1.0f, width * 1.0f, 1.0f};
-  auto im_info =
-      torch::from_blob(im_info_data.data(), {1, 3}).clone().to(device);
-  return std::make_tuple(input, im_info);
+// The image as a float CHW tensor on the device.
+torch::Tensor to_chw(cv::Mat& img, c10::Device device) {
+  auto hwc = torch::from_blob(img.data, {img.rows, img.cols, 3}, torch::kUInt8);
+  return hwc.to(device, torch::kFloat).permute({2, 0, 1}).contiguous();
 }
 
-c10::IValue get_tracing_inputs(cv::Mat& img, c10::Device device) {
-  const int height = img.rows;
-  const int width = img.cols;
-  const int channels = 3;
-
-  auto input =
-      torch::from_blob(img.data, {height, width, channels}, torch::kUInt8);
-  // HWC to CHW
-  input = input.to(device, torch::kFloat).permute({2, 0, 1}).contiguous();
-  return input;
-}
-
-// create a Tuple[Dict[str, Tensor]] which is the input type of scripted model
-c10::IValue get_scripting_inputs(cv::Mat& img, c10::Device device) {
-  const int height = img.rows;
-  const int width = img.cols;
-  const int channels = 3;
-
-  auto img_tensor =
-      torch::from_blob(img.data, {height, width, channels}, torch::kUInt8);
-  // HWC to CHW
-  img_tensor =
-      img_tensor.to(device, torch::kFloat).permute({2, 0, 1}).contiguous();
-  auto dic = c10::Dict<std::string, torch::Tensor>();
-  dic.insert("image", img_tensor);
-  return std::make_tuple(dic);
-}
-
+// The model input for an image, in the format of the export method.
 c10::IValue
-get_inputs(std::string export_method, cv::Mat& img, c10::Device device) {
-  // Given an image, create inputs in the format required by the model.
-  if (export_method == "tracing")
-    return get_tracing_inputs(img, device);
-  if (export_method == "caffe2_tracing")
-    return get_caffe2_tracing_inputs(img, device);
-  if (export_method == "scripting")
-    return get_scripting_inputs(img, device);
+get_inputs(const std::string& method, cv::Mat& img, c10::Device device) {
+  auto chw = to_chw(img, device);
+  if (method == "tracing")
+    return chw;
+  if (method == "caffe2_tracing") {
+    // Unlike tracing, caffe2_tracing does not pad inside the graph, and FPN
+    // models need sizes divisible by 32.
+    assert(img.rows % 32 == 0 && img.cols % 32 == 0);
+    std::array<float, 3> hw_scale{img.rows * 1.0f, img.cols * 1.0f, 1.0f};
+    auto im_info = torch::from_blob(hw_scale.data(), {1, 3}).clone().to(device);
+    return std::make_tuple(chw.unsqueeze(0), im_info);
+  }
+  if (method == "scripting") {
+    // A scripted model takes a Tuple[Dict[str, Tensor]].
+    c10::Dict<std::string, torch::Tensor> named;
+    named.insert("image", chw);
+    return std::make_tuple(named);
+  }
   abort();
 }
 
@@ -85,38 +54,28 @@ struct MaskRCNNOutputs {
   }
 };
 
-MaskRCNNOutputs get_outputs(std::string export_method, c10::IValue outputs) {
-  // Given outputs of the model, extract tensors from it to turn into a
-  // common MaskRCNNOutputs format.
-  if (export_method == "tracing") {
-    auto out_tuple = outputs.toTuple()->elements();
-    // They are ordered alphabetically by their field name in Instances
+// The tensors of the model output, whose layout depends on the export method.
+MaskRCNNOutputs get_outputs(const std::string& method, c10::IValue outputs) {
+  if (method == "scripting") {
+    // The ScriptableAdapter of export_model.py returns List[Dict[str, Any]].
+    auto fields = outputs.toList().get(0).toGenericDict();
     return MaskRCNNOutputs{
-        out_tuple[0].toTensor(),
-        out_tuple[1].toTensor(),
-        out_tuple[2].toTensor(),
-        out_tuple[3].toTensor()};
+        fields.at("pred_boxes").toTensor(),
+        fields.at("pred_classes").toTensor(),
+        fields.at("pred_masks").toTensor(),
+        fields.at("scores").toTensor()};
   }
-  if (export_method == "caffe2_tracing") {
-    auto out_tuple = outputs.toTuple()->elements();
-    // A legacy order used by caffe2 models
-    return MaskRCNNOutputs{
-        out_tuple[0].toTensor(),
-        out_tuple[2].toTensor(),
-        out_tuple[3].toTensor(),
-        out_tuple[1].toTensor()};
-  }
-  if (export_method == "scripting") {
-    // With the ScriptableAdapter defined in export_model.py, the output is
-    // List[Dict[str, Any]].
-    auto out_dict = outputs.toList().get(0).toGenericDict();
-    return MaskRCNNOutputs{
-        out_dict.at("pred_boxes").toTensor(),
-        out_dict.at("pred_classes").toTensor(),
-        out_dict.at("pred_masks").toTensor(),
-        out_dict.at("scores").toTensor()};
-  }
-  abort();
+  if (method != "tracing" && method != "caffe2_tracing")
+    abort();
+  // tracing orders the fields of Instances by name: boxes, classes, masks,
+  // scores. caffe2 models use the legacy order boxes, scores, classes, masks.
+  const bool legacy = method == "caffe2_tracing";
+  auto fields = outputs.toTuple()->elements();
+  return MaskRCNNOutputs{
+      fields[0].toTensor(),
+      fields[legacy ? 2 : 1].toTensor(),
+      fields[legacy ? 3 : 2].toTensor(),
+      fields[legacy ? 1 : 3].toTensor()};
 }
 
 int main(int argc, const char* argv[]) {
@@ -140,48 +99,45 @@ Usage:
   torch::autograd::AutoGradMode guard(false);
   auto module = torch::jit::load(argv[1]);
 
+  // The whole model is taken to be on the device of its first buffer.
   assert(module.buffers().size() > 0);
-  // Assume that the entire model is on the same device.
-  // We just put input to this device.
   auto device = (*begin(module.buffers())).device();
 
   cv::Mat input_img = cv::imread(image_file, cv::IMREAD_COLOR);
   auto inputs = get_inputs(export_method, input_img, device);
 
-  // Run the network
-  auto output = module.forward({inputs});
-  if (device.is_cuda())
-    c10::cuda::getCurrentCUDAStream().synchronize();
-
-  // run 3 more times to benchmark
-  int N_benchmark = 3, N_warmup = 1;
-  auto start_time = chrono::high_resolution_clock::now();
-  for (int i = 0; i < N_benchmark + N_warmup; ++i) {
-    if (i == N_warmup)
-      start_time = chrono::high_resolution_clock::now();
-    output = module.forward({inputs});
+  auto run = [&]() {
+    auto result = module.forward({inputs});
     if (device.is_cuda())
       c10::cuda::getCurrentCUDAStream().synchronize();
-  }
+    return result;
+  };
+  auto output = run();
+
+  // Benchmark: one more warmup run, then the timed ones.
+  const int N_benchmark = 3, N_warmup = 1;
+  for (int i = 0; i < N_warmup; ++i)
+    output = run();
+  auto start_time = chrono::high_resolution_clock::now();
+  for (int i = 0; i < N_benchmark; ++i)
+    output = run();
   auto end_time = chrono::high_resolution_clock::now();
   auto ms = chrono::duration_cast<chrono::microseconds>(end_time - start_time)
                 .count();
   cout << "Latency (should vary with different inputs): "
        << ms * 1.0 / 1e6 / N_benchmark << " seconds" << endl;
 
-  // Parse Mask R-CNN outputs
   auto rcnn_outputs = get_outputs(export_method, output);
   cout << "Number of detected objects: " << rcnn_outputs.num_instances()
        << endl;
 
-  cout << "pred_boxes: " << rcnn_outputs.pred_boxes.toString() << " "
-       << rcnn_outputs.pred_boxes.sizes() << endl;
-  cout << "scores: " << rcnn_outputs.scores.toString() << " "
-       << rcnn_outputs.scores.sizes() << endl;
-  cout << "pred_classes: " << rcnn_outputs.pred_classes.toString() << " "
-       << rcnn_outputs.pred_classes.sizes() << endl;
-  cout << "pred_masks: " << rcnn_outputs.pred_masks.toString() << " "
-       << rcnn_outputs.pred_masks.sizes() << endl;
+  auto describe = [](const char* name, const at::Tensor& t) {
+    cout << name << ": " << t.toString() << " " << t.sizes() << endl;
+  };
+  describe("pred_boxes", rcnn_outputs.pred_boxes);
+  describe("scores", rcnn_outputs.scores);
+  describe("pred_classes", rcnn_outputs.pred_classes);
+  describe("pred_masks", rcnn_outputs.pred_masks);
 
   cout << rcnn_outputs.pred_boxes << endl;
   return 0;

@@ -1,28 +1,20 @@
-# -*- coding: utf-8 -*-
-# Copyright (c) Facebook, Inc. and its affiliates.
-
 import logging
 from typing import Dict, List
 import torch
 from torch import nn
 
-from detectron2.config import configurable
-from detectron2.structures import ImageList
+from detectron2.config.config import configurable
 
 from ..postprocessing import detector_postprocess, sem_seg_postprocess
 from .build import META_ARCH_REGISTRY
 from .rcnn import GeneralizedRCNN
-from .semantic_seg import build_sem_seg_head
+from .semantic_seg import _pad_sem_seg, build_sem_seg_head
 
 __all__ = ["PanopticFPN"]
 
 
 @META_ARCH_REGISTRY.register()
 class PanopticFPN(GeneralizedRCNN):
-    """
-    Implement the paper :paper:`PanopticFPN`.
-    """
-
     @configurable
     def __init__(
         self,
@@ -33,22 +25,8 @@ class PanopticFPN(GeneralizedRCNN):
         combine_instances_score_thresh: float = 0.5,
         **kwargs,
     ):
-        """
-        NOTE: this interface is experimental.
-
-        Args:
-            sem_seg_head: a module for the semantic segmentation head.
-            combine_overlap_thresh: combine masks into one instances if
-                they have enough overlap
-            combine_stuff_area_thresh: ignore stuff areas smaller than this threshold
-            combine_instances_score_thresh: ignore instances whose score is
-                smaller than this threshold
-
-        Other arguments are the same as :class:`GeneralizedRCNN`.
-        """
         super().__init__(**kwargs)
         self.sem_seg_head = sem_seg_head
-        # options when combining instance & semantic outputs
         self.combine_overlap_thresh = combine_overlap_thresh
         self.combine_stuff_area_thresh = combine_stuff_area_thresh
         self.combine_instances_score_thresh = combine_instances_score_thresh
@@ -56,129 +34,80 @@ class PanopticFPN(GeneralizedRCNN):
     @classmethod
     def from_config(cls, cfg):
         ret = super().from_config(cfg)
+        panoptic = cfg.MODEL.PANOPTIC_FPN
         ret.update(
             {
-                "combine_overlap_thresh": cfg.MODEL.PANOPTIC_FPN.COMBINE.OVERLAP_THRESH,
-                "combine_stuff_area_thresh": cfg.MODEL.PANOPTIC_FPN.COMBINE.STUFF_AREA_LIMIT,
-                "combine_instances_score_thresh": cfg.MODEL.PANOPTIC_FPN.COMBINE.INSTANCES_CONFIDENCE_THRESH,  # noqa
+                "combine_overlap_thresh": panoptic.COMBINE.OVERLAP_THRESH,
+                "combine_stuff_area_thresh": panoptic.COMBINE.STUFF_AREA_LIMIT,
+                "combine_instances_score_thresh": panoptic.COMBINE.INSTANCES_CONFIDENCE_THRESH,
             }
         )
         ret["sem_seg_head"] = build_sem_seg_head(cfg, ret["backbone"].output_shape())
         logger = logging.getLogger(__name__)
-        if not cfg.MODEL.PANOPTIC_FPN.COMBINE.ENABLED:
+        if not panoptic.COMBINE.ENABLED:
             logger.warning(
                 "PANOPTIC_FPN.COMBINED.ENABLED is no longer used. "
                 " model.inference(do_postprocess=) should be used to toggle postprocessing."
             )
-        if cfg.MODEL.PANOPTIC_FPN.INSTANCE_LOSS_WEIGHT != 1.0:
-            w = cfg.MODEL.PANOPTIC_FPN.INSTANCE_LOSS_WEIGHT
+        w = panoptic.INSTANCE_LOSS_WEIGHT
+        if w != 1.0:
             logger.warning(
                 "PANOPTIC_FPN.INSTANCE_LOSS_WEIGHT should be replaced by weights on each ROI head."
             )
-
-            def update_weight(x):
-                if isinstance(x, dict):
-                    return {k: v * w for k, v in x.items()}
-                else:
-                    return x * w
-
             roi_heads = ret["roi_heads"]
-            roi_heads.box_predictor.loss_weight = update_weight(roi_heads.box_predictor.loss_weight)
-            roi_heads.mask_head.loss_weight = update_weight(roi_heads.mask_head.loss_weight)
+            for module in (roi_heads.box_predictor, roi_heads.mask_head):
+                old = module.loss_weight
+                if isinstance(old, dict):
+                    module.loss_weight = {k: v * w for k, v in old.items()}
+                else:
+                    module.loss_weight = old * w
         return ret
 
     def forward(self, batched_inputs):
-        """
-        Args:
-            batched_inputs: a list, batched outputs of :class:`DatasetMapper`.
-                Each item in the list contains the inputs for one image.
-
-                For now, each item in the list is a dict that contains:
-
-                * "image": Tensor, image in (C, H, W) format.
-                * "instances": Instances
-                * "sem_seg": semantic segmentation ground truth.
-                * Other information that's included in the original dicts, such as:
-                  "height", "width" (int): the output resolution of the model, used in inference.
-                  See :meth:`postprocess` for details.
-
-        Returns:
-            list[dict]:
-                each dict has the results for one image. The dict contains the following keys:
-
-                * "instances": see :meth:`GeneralizedRCNN.forward` for its format.
-                * "sem_seg": see :meth:`SemanticSegmentor.forward` for its format.
-                * "panoptic_seg": See the return value of
-                  :func:`combine_semantic_and_instance_outputs` for its format.
-        """
+        """Training needs "sem_seg" inputs; the outputs also have "sem_seg" and "panoptic_seg"."""
         if not self.training:
             return self.inference(batched_inputs)
         images = self.preprocess_image(batched_inputs)
         features = self.backbone(images.tensor)
 
         assert "sem_seg" in batched_inputs[0]
-        gt_sem_seg = [x["sem_seg"].to(self.device) for x in batched_inputs]
-        gt_sem_seg = ImageList.from_tensors(
-            gt_sem_seg,
-            self.backbone.size_divisibility,
-            self.sem_seg_head.ignore_value,
-            self.backbone.padding_constraints,
-        ).tensor
-        sem_seg_results, sem_seg_losses = self.sem_seg_head(features, gt_sem_seg)
+        _, losses = self.sem_seg_head(features, _pad_sem_seg(self, batched_inputs))
 
         gt_instances = [x["instances"].to(self.device) for x in batched_inputs]
         proposals, proposal_losses = self.proposal_generator(images, features, gt_instances)
-        detector_results, detector_losses = self.roi_heads(
-            images, features, proposals, gt_instances
-        )
+        _, detector_losses = self.roi_heads(images, features, proposals, gt_instances)
 
-        losses = sem_seg_losses
         losses.update(proposal_losses)
         losses.update(detector_losses)
         return losses
 
     def inference(self, batched_inputs: List[Dict[str, torch.Tensor]], do_postprocess: bool = True):
-        """
-        Run inference on the given inputs.
-
-        Args:
-            batched_inputs (list[dict]): same as in :meth:`forward`
-            do_postprocess (bool): whether to apply post-processing on the outputs.
-
-        Returns:
-            When do_postprocess=True, see docs in :meth:`forward`.
-            Otherwise, returns a (list[Instances], list[Tensor]) that contains
-            the raw detector outputs, and raw semantic segmentation outputs.
-        """
+        """do_postprocess: False returns the raw (detector results, sem seg results)."""
         images = self.preprocess_image(batched_inputs)
         features = self.backbone(images.tensor)
-        sem_seg_results, sem_seg_losses = self.sem_seg_head(features, None)
+        sem_seg_results, _ = self.sem_seg_head(features, None)
         proposals, _ = self.proposal_generator(images, features, None)
         detector_results, _ = self.roi_heads(images, features, proposals, None)
-
-        if do_postprocess:
-            processed_results = []
-            for sem_seg_result, detector_result, input_per_image, image_size in zip(
-                sem_seg_results, detector_results, batched_inputs, images.image_sizes
-            ):
-                height = input_per_image.get("height", image_size[0])
-                width = input_per_image.get("width", image_size[1])
-                sem_seg_r = sem_seg_postprocess(sem_seg_result, image_size, height, width)
-                detector_r = detector_postprocess(detector_result, height, width)
-
-                processed_results.append({"sem_seg": sem_seg_r, "instances": detector_r})
-
-                panoptic_r = combine_semantic_and_instance_outputs(
-                    detector_r,
-                    sem_seg_r.argmax(dim=0),
-                    self.combine_overlap_thresh,
-                    self.combine_stuff_area_thresh,
-                    self.combine_instances_score_thresh,
-                )
-                processed_results[-1]["panoptic_seg"] = panoptic_r
-            return processed_results
-        else:
+        if not do_postprocess:
             return detector_results, sem_seg_results
+
+        processed = []
+        for sem_seg, instances, inp, size in zip(
+            sem_seg_results, detector_results, batched_inputs, images.image_sizes
+        ):
+            height = inp.get("height", size[0])
+            width = inp.get("width", size[1])
+            sem_seg = sem_seg_postprocess(sem_seg, size, height, width)
+            instances = detector_postprocess(instances, height, width)
+            panoptic = combine_semantic_and_instance_outputs(
+                instances,
+                sem_seg.argmax(dim=0),
+                self.combine_overlap_thresh,
+                self.combine_stuff_area_thresh,
+                self.combine_instances_score_thresh,
+            )
+            processed.append({"sem_seg": sem_seg, "instances": instances, "panoptic_seg": panoptic})
+        return processed
 
 
 def combine_semantic_and_instance_outputs(
@@ -189,81 +118,53 @@ def combine_semantic_and_instance_outputs(
     instances_score_thresh,
 ):
     """
-    Implement a simple combining logic following
-    "combine_semantic_and_instance_predictions.py" in panopticapi
-    to produce panoptic segmentation outputs.
+    instance_results: Instances with scores, pred_classes and (N, H, W) pred_masks;
+    semantic_results: (H, W) class ids, where 0 stands for all thing classes.
 
-    Args:
-        instance_results: output of :func:`detector_postprocess`.
-        semantic_results: an (H, W) tensor, each element is the contiguous semantic
-            category id
+    Instances are placed from the highest score down to instances_score_thresh, except
+    those hidden by more than overlap_threshold; then each stuff class gets what is left of
+    its pixels, if at least stuff_area_thresh.
 
-    Returns:
-        panoptic_seg (Tensor): of shape (height, width) where the values are ids for each segment.
-        segments_info (list[dict]): Describe each segment in `panoptic_seg`.
-            Each dict contains keys "id", "category_id", "isthing".
+    Returns the (H, W) int32 segment ids, 0 for no segment, and the list of segment dicts.
     """
     panoptic_seg = torch.zeros_like(semantic_results, dtype=torch.int32)
-
-    # sort instance outputs by scores
-    sorted_inds = torch.argsort(-instance_results.scores)
-
-    current_segment_id = 0
+    masks = instance_results.pred_masks.to(dtype=torch.bool, device=panoptic_seg.device)
     segments_info = []
-
-    instance_masks = instance_results.pred_masks.to(dtype=torch.bool, device=panoptic_seg.device)
-
-    # Add instances one-by-one, check for overlaps with existing ones
-    for inst_id in sorted_inds:
-        score = instance_results.scores[inst_id].item()
+    for idx in torch.argsort(-instance_results.scores):
+        score = instance_results.scores[idx].item()
         if score < instances_score_thresh:
             break
-        mask = instance_masks[inst_id]  # H,W
-        mask_area = mask.sum().item()
-
-        if mask_area == 0:
+        mask = masks[idx]
+        area = mask.sum().item()
+        if area == 0:
             continue
-
-        intersect = (mask > 0) & (panoptic_seg > 0)
-        intersect_area = intersect.sum().item()
-
-        if intersect_area * 1.0 / mask_area > overlap_threshold:
+        overlap = (mask & (panoptic_seg > 0)).sum().item()
+        if overlap * 1.0 / area > overlap_threshold:
             continue
-
-        if intersect_area > 0:
+        if overlap > 0:
             mask = mask & (panoptic_seg == 0)
-
-        current_segment_id += 1
-        panoptic_seg[mask] = current_segment_id
+        segment_id = len(segments_info) + 1
+        panoptic_seg[mask] = segment_id
         segments_info.append(
             {
-                "id": current_segment_id,
+                "id": segment_id,
                 "isthing": True,
                 "score": score,
-                "category_id": instance_results.pred_classes[inst_id].item(),
-                "instance_id": inst_id.item(),
+                "category_id": instance_results.pred_classes[idx].item(),
+                "instance_id": idx.item(),
             }
         )
 
-    # Add semantic results to remaining empty areas
-    semantic_labels = torch.unique(semantic_results).cpu().tolist()
-    for semantic_label in semantic_labels:
-        if semantic_label == 0:  # 0 is a special "thing" class
+    for label in torch.unique(semantic_results).cpu().tolist():
+        if label == 0:
             continue
-        mask = (semantic_results == semantic_label) & (panoptic_seg == 0)
-        mask_area = mask.sum().item()
-        if mask_area < stuff_area_thresh:
+        mask = (semantic_results == label) & (panoptic_seg == 0)
+        area = mask.sum().item()
+        if area < stuff_area_thresh:
             continue
-
-        current_segment_id += 1
-        panoptic_seg[mask] = current_segment_id
+        segment_id = len(segments_info) + 1
+        panoptic_seg[mask] = segment_id
         segments_info.append(
-            {
-                "id": current_segment_id,
-                "isthing": False,
-                "category_id": semantic_label,
-                "area": mask_area,
-            }
+            {"id": segment_id, "isthing": False, "category_id": label, "area": area}
         )
-
     return panoptic_seg, segments_info

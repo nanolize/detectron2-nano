@@ -1,11 +1,7 @@
-# Copyright (c) Facebook, Inc. and its affiliates.
-
-# pyre-unsafe
-
 import os
 from typing import Dict, Optional
 
-from detectron2.config import CfgNode
+from detectron2.config.config import CfgNode
 
 
 def is_relative_local_path(path: str) -> bool:
@@ -14,14 +10,8 @@ def is_relative_local_path(path: str) -> bool:
 
 
 def maybe_prepend_base_path(base_path: Optional[str], path: str):
-    """
-    Prepends the provided path with a base path prefix if:
-    1) base path is not None;
-    2) path is a local path
-    """
-    if base_path is None:
-        return path
-    if is_relative_local_path(path):
+    """Joins `path` to `base_path` if there is one and `path` is a relative local path."""
+    if base_path is not None and is_relative_local_path(path):
         return os.path.join(base_path, path)
     return path
 

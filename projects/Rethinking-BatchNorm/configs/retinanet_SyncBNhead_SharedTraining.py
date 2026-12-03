@@ -8,11 +8,10 @@ from detectron2.modeling.meta_arch.retinanet import RetinaNetHead
 def apply_sequential(inputs, modules):
     for mod in modules:
         if isinstance(mod, (nn.BatchNorm2d, nn.SyncBatchNorm)):
-            # for BN layer, normalize all inputs together
+            # a BN layer normalizes all inputs together
             shapes = [i.shape for i in inputs]
             spatial_sizes = [s[2] * s[3] for s in shapes]
-            x = [i.flatten(2) for i in inputs]
-            x = torch.cat(x, dim=2).unsqueeze(3)
+            x = torch.cat([i.flatten(2) for i in inputs], dim=2).unsqueeze(3)
             x = mod(x).split(spatial_sizes, dim=2)
             inputs = [i.view(s) for s, i in zip(shapes, x)]
         else:

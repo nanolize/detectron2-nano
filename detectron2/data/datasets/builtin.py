@@ -1,25 +1,8 @@
-# -*- coding: utf-8 -*-
-# Copyright (c) Facebook, Inc. and its affiliates.
-
-
-"""
-This file registers pre-defined datasets at hard-coded paths, and their metadata.
-
-We hard-code metadata for common datasets. This will enable:
-1. Consistency check when loading the datasets
-2. Use models on these standard datasets directly and run demos,
-   without having to download the dataset annotations
-
-We hard-code some paths to the dataset that's assumed to
-exist in "./datasets/".
-
-Users SHOULD NOT use this file to create new dataset / metadata for new dataset.
-To add new dataset, refer to the tutorial "docs/DATASETS.md".
-"""
-
+# Registers the datasets expected at fixed paths under the dataset root, with hard-coded
+# metadata, so that their models can be used without the annotation files.
 import os
 
-from detectron2.data import DatasetCatalog, MetadataCatalog
+from detectron2.data.catalog import DatasetCatalog, MetadataCatalog
 
 from .builtin_meta import ADE20K_SEM_SEG_CATEGORIES, _get_builtin_metadata
 from .cityscapes import load_cityscapes_instances, load_cityscapes_semantic
@@ -29,136 +12,100 @@ from .coco_panoptic import register_coco_panoptic, register_coco_panoptic_separa
 from .lvis import get_lvis_instances_meta, register_lvis_instances
 from .pascal_voc import register_pascal_voc
 
-# ==== Predefined datasets and splits for COCO ==========
+# (dataset name after "coco_", image directory, split in the annotation file name)
+_COCO_SPLITS = [
+    ("2014_train", "train2014", "train2014"),
+    ("2014_val", "val2014", "val2014"),
+    ("2014_minival", "val2014", "minival2014"),
+    ("2014_valminusminival", "val2014", "valminusminival2014"),
+    ("2017_train", "train2017", "train2017"),
+    ("2017_val", "val2017", "val2017"),
+    ("2017_test", "test2017", "test2017"),
+    ("2017_test-dev", "test2017", "test-dev2017"),
+    ("2017_val_100", "val2017", "val2017_100"),
+]
 
-_PREDEFINED_SPLITS_COCO = {}
-_PREDEFINED_SPLITS_COCO["coco"] = {
-    "coco_2014_train": ("coco/train2014", "coco/annotations/instances_train2014.json"),
-    "coco_2014_val": ("coco/val2014", "coco/annotations/instances_val2014.json"),
-    "coco_2014_minival": ("coco/val2014", "coco/annotations/instances_minival2014.json"),
-    "coco_2014_valminusminival": (
-        "coco/val2014",
-        "coco/annotations/instances_valminusminival2014.json",
-    ),
-    "coco_2017_train": ("coco/train2017", "coco/annotations/instances_train2017.json"),
-    "coco_2017_val": ("coco/val2017", "coco/annotations/instances_val2017.json"),
-    "coco_2017_test": ("coco/test2017", "coco/annotations/image_info_test2017.json"),
-    "coco_2017_test-dev": ("coco/test2017", "coco/annotations/image_info_test-dev2017.json"),
-    "coco_2017_val_100": ("coco/val2017", "coco/annotations/instances_val2017_100.json"),
+# metadata name -> dataset name -> (image root, annotation file)
+_PREDEFINED_SPLITS_COCO = {
+    "coco": {
+        "coco_" + name: (
+            "coco/" + image_dir,
+            "coco/annotations/{}_{}.json".format(
+                "image_info" if "test" in name else "instances", split
+            ),
+        )
+        for name, image_dir, split in _COCO_SPLITS
+    },
+    "coco_person": {
+        "keypoints_coco_" + name: (
+            "coco/" + image_dir,
+            f"coco/annotations/person_keypoints_{split}.json",
+        )
+        for name, image_dir, split in _COCO_SPLITS
+        if "test" not in name
+    },
 }
 
-_PREDEFINED_SPLITS_COCO["coco_person"] = {
-    "keypoints_coco_2014_train": (
-        "coco/train2014",
-        "coco/annotations/person_keypoints_train2014.json",
-    ),
-    "keypoints_coco_2014_val": ("coco/val2014", "coco/annotations/person_keypoints_val2014.json"),
-    "keypoints_coco_2014_minival": (
-        "coco/val2014",
-        "coco/annotations/person_keypoints_minival2014.json",
-    ),
-    "keypoints_coco_2014_valminusminival": (
-        "coco/val2014",
-        "coco/annotations/person_keypoints_valminusminival2014.json",
-    ),
-    "keypoints_coco_2017_train": (
-        "coco/train2017",
-        "coco/annotations/person_keypoints_train2017.json",
-    ),
-    "keypoints_coco_2017_val": ("coco/val2017", "coco/annotations/person_keypoints_val2017.json"),
-    "keypoints_coco_2017_val_100": (
-        "coco/val2017",
-        "coco/annotations/person_keypoints_val2017_100.json",
-    ),
-}
-
-
+# dataset name -> (panoptic PNG directory, panoptic json, directory of the semantic PNGs that
+# datasets/prepare_panoptic_fpn.py makes of them)
 _PREDEFINED_SPLITS_COCO_PANOPTIC = {
-    "coco_2017_train_panoptic": (
-        # This is the original panoptic annotation directory
-        "coco/panoptic_train2017",
-        "coco/annotations/panoptic_train2017.json",
-        # This directory contains semantic annotations that are
-        # converted from panoptic annotations.
-        # It is used by PanopticFPN.
-        # You can use the script at detectron2/datasets/prepare_panoptic_fpn.py
-        # to create these directories.
-        "coco/panoptic_stuff_train2017",
-    ),
-    "coco_2017_val_panoptic": (
-        "coco/panoptic_val2017",
-        "coco/annotations/panoptic_val2017.json",
-        "coco/panoptic_stuff_val2017",
-    ),
-    "coco_2017_val_100_panoptic": (
-        "coco/panoptic_val2017_100",
-        "coco/annotations/panoptic_val2017_100.json",
-        "coco/panoptic_stuff_val2017_100",
-    ),
+    f"coco_2017_{name}_panoptic": (
+        "coco/panoptic_" + split,
+        f"coco/annotations/panoptic_{split}.json",
+        "coco/panoptic_stuff_" + split,
+    )
+    for name, split in [("train", "train2017"), ("val", "val2017"), ("val_100", "val2017_100")]
 }
+
+
+def _under(root, path):
+    return os.path.join(root, path) if "://" not in path else path
 
 
 def register_all_coco(root):
     for dataset_name, splits_per_dataset in _PREDEFINED_SPLITS_COCO.items():
         for key, (image_root, json_file) in splits_per_dataset.items():
-            # Assume pre-defined datasets live in `./datasets`.
             register_coco_instances(
                 key,
                 _get_builtin_metadata(dataset_name),
-                os.path.join(root, json_file) if "://" not in json_file else json_file,
+                _under(root, json_file),
                 os.path.join(root, image_root),
             )
 
-    for (
-        prefix,
-        (panoptic_root, panoptic_json, semantic_root),
-    ) in _PREDEFINED_SPLITS_COCO_PANOPTIC.items():
-        prefix_instances = prefix[: -len("_panoptic")]
-        instances_meta = MetadataCatalog.get(prefix_instances)
+    for prefix, paths in _PREDEFINED_SPLITS_COCO_PANOPTIC.items():
+        panoptic_root, panoptic_json, semantic_root = (os.path.join(root, p) for p in paths)
+        instances_meta = MetadataCatalog.get(prefix[: -len("_panoptic")])
         image_root, instances_json = instances_meta.image_root, instances_meta.json_file
-        # The "separated" version of COCO panoptic segmentation dataset,
-        # e.g. used by Panoptic FPN
         register_coco_panoptic_separated(
             prefix,
             _get_builtin_metadata("coco_panoptic_separated"),
             image_root,
-            os.path.join(root, panoptic_root),
-            os.path.join(root, panoptic_json),
-            os.path.join(root, semantic_root),
+            panoptic_root,
+            panoptic_json,
+            semantic_root,
             instances_json,
         )
-        # The "standard" version of COCO panoptic segmentation dataset,
-        # e.g. used by Panoptic-DeepLab
         register_coco_panoptic(
             prefix,
             _get_builtin_metadata("coco_panoptic_standard"),
             image_root,
-            os.path.join(root, panoptic_root),
-            os.path.join(root, panoptic_json),
+            panoptic_root,
+            panoptic_json,
             instances_json,
         )
 
 
-# ==== Predefined datasets and splits for LVIS ==========
-
-
+# metadata name -> dataset name -> (image root, annotation file)
 _PREDEFINED_SPLITS_LVIS = {
-    "lvis_v1": {
-        "lvis_v1_train": ("coco/", "lvis/lvis_v1_train.json"),
-        "lvis_v1_val": ("coco/", "lvis/lvis_v1_val.json"),
-        "lvis_v1_test_dev": ("coco/", "lvis/lvis_v1_image_info_test_dev.json"),
-        "lvis_v1_test_challenge": ("coco/", "lvis/lvis_v1_image_info_test_challenge.json"),
-    },
-    "lvis_v0.5": {
-        "lvis_v0.5_train": ("coco/", "lvis/lvis_v0.5_train.json"),
-        "lvis_v0.5_val": ("coco/", "lvis/lvis_v0.5_val.json"),
-        "lvis_v0.5_val_rand_100": ("coco/", "lvis/lvis_v0.5_val_rand_100.json"),
-        "lvis_v0.5_test": ("coco/", "lvis/lvis_v0.5_image_info_test.json"),
-    },
-    "lvis_v0.5_cocofied": {
-        "lvis_v0.5_train_cocofied": ("coco/", "lvis/lvis_v0.5_train_cocofied.json"),
-        "lvis_v0.5_val_cocofied": ("coco/", "lvis/lvis_v0.5_val_cocofied.json"),
-    },
+    meta_name: {
+        name: ("coco/", "lvis/{}.json".format(name.replace("_test", "_image_info_test")))
+        for name in names.split()
+    }
+    for meta_name, names in [
+        ("lvis_v1", "lvis_v1_train lvis_v1_val lvis_v1_test_dev lvis_v1_test_challenge"),
+        ("lvis_v0.5", "lvis_v0.5_train lvis_v0.5_val lvis_v0.5_val_rand_100 lvis_v0.5_test"),
+        ("lvis_v0.5_cocofied", "lvis_v0.5_train_cocofied lvis_v0.5_val_cocofied"),
+    ]
 }
 
 
@@ -168,26 +115,18 @@ def register_all_lvis(root):
             register_lvis_instances(
                 key,
                 get_lvis_instances_meta(dataset_name),
-                os.path.join(root, json_file) if "://" not in json_file else json_file,
+                _under(root, json_file),
                 os.path.join(root, image_root),
             )
 
 
-# ==== Predefined splits for raw cityscapes images ===========
-_RAW_CITYSCAPES_SPLITS = {
-    "cityscapes_fine_{task}_train": ("cityscapes/leftImg8bit/train/", "cityscapes/gtFine/train/"),
-    "cityscapes_fine_{task}_val": ("cityscapes/leftImg8bit/val/", "cityscapes/gtFine/val/"),
-    "cityscapes_fine_{task}_test": ("cityscapes/leftImg8bit/test/", "cityscapes/gtFine/test/"),
-}
-
-
 def register_all_cityscapes(root):
-    for key, (image_dir, gt_dir) in _RAW_CITYSCAPES_SPLITS.items():
+    for split in ("train", "val", "test"):
         meta = _get_builtin_metadata("cityscapes")
-        image_dir = os.path.join(root, image_dir)
-        gt_dir = os.path.join(root, gt_dir)
+        image_dir = os.path.join(root, f"cityscapes/leftImg8bit/{split}/")
+        gt_dir = os.path.join(root, f"cityscapes/gtFine/{split}/")
 
-        inst_key = key.format(task="instance_seg")
+        inst_key = f"cityscapes_fine_instance_seg_{split}"
         DatasetCatalog.register(
             inst_key,
             lambda x=image_dir, y=gt_dir: load_cityscapes_instances(
@@ -198,7 +137,7 @@ def register_all_cityscapes(root):
             image_dir=image_dir, gt_dir=gt_dir, evaluator_type="cityscapes_instance", **meta
         )
 
-        sem_key = key.format(task="sem_seg")
+        sem_key = f"cityscapes_fine_sem_seg_{split}"
         DatasetCatalog.register(
             sem_key, lambda x=image_dir, y=gt_dir: load_cityscapes_semantic(x, y)
         )
@@ -211,21 +150,12 @@ def register_all_cityscapes(root):
         )
 
 
-# ==== Predefined splits for PASCAL VOC ===========
 def register_all_pascal_voc(root):
-    SPLITS = [
-        ("voc_2007_trainval", "VOC2007", "trainval"),
-        ("voc_2007_train", "VOC2007", "train"),
-        ("voc_2007_val", "VOC2007", "val"),
-        ("voc_2007_test", "VOC2007", "test"),
-        ("voc_2012_trainval", "VOC2012", "trainval"),
-        ("voc_2012_train", "VOC2012", "train"),
-        ("voc_2012_val", "VOC2012", "val"),
-    ]
-    for name, dirname, split in SPLITS:
-        year = 2007 if "2007" in name else 2012
-        register_pascal_voc(name, os.path.join(root, dirname), split, year)
-        MetadataCatalog.get(name).evaluator_type = "pascal_voc"
+    for year, splits in [(2007, "trainval train val test"), (2012, "trainval train val")]:
+        for split in splits.split():
+            name = f"voc_{year}_{split}"
+            register_pascal_voc(name, os.path.join(root, f"VOC{year}"), split, year)
+            MetadataCatalog.get(name).evaluator_type = "pascal_voc"
 
 
 def register_all_ade20k(root):
@@ -246,10 +176,8 @@ def register_all_ade20k(root):
         )
 
 
-# True for open source;
-# Internally at fb, we register them elsewhere
+# Not when this file is run or loaded under another name.
 if __name__.endswith(".builtin"):
-    # Assume pre-defined datasets live in `./datasets`.
     _root = os.path.expanduser(os.getenv("DETECTRON2_DATASETS", "datasets"))
     register_all_coco(_root)
     register_all_lvis(_root)

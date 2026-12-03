@@ -9,32 +9,40 @@ from torch import Tensor, nn
 import detectron2.data.transforms as T
 from detectron2.checkpoint import DetectionCheckpointer
 from detectron2.config import get_cfg
-from detectron2.data import build_detection_test_loader, detection_utils
+from detectron2.data.build import build_detection_test_loader
+from detectron2.data import detection_utils
 from detectron2.evaluation import COCOEvaluator, inference_on_dataset, print_csv_format
-from detectron2.export import (
-    STABLE_ONNX_OPSET_VERSION,
-    TracingAdapter,
-    dump_torchscript_IR,
-    scripting_with_instances,
-)
-from detectron2.modeling import GeneralizedRCNN, RetinaNet, build_model
+from detectron2.export import STABLE_ONNX_OPSET_VERSION
+from detectron2.export.flatten import TracingAdapter
+from detectron2.export.torchscript import dump_torchscript_IR, scripting_with_instances
+from detectron2.modeling.meta_arch.rcnn import GeneralizedRCNN
+from detectron2.modeling.meta_arch.retinanet import RetinaNet
+from detectron2.modeling import build_model
 from detectron2.modeling.postprocessing import detector_postprocess
 from detectron2.projects.point_rend import add_pointrend_config
-from detectron2.structures import Boxes
+from detectron2.structures.boxes import Boxes
 from detectron2.utils.env import TORCH_VERSION
 from detectron2.utils.file_io import PathManager
 from detectron2.utils.logger import setup_logger
 
+# main() sets the globals `logger`, `cfg` and `args`, which the functions below read.
+
 
 def setup_cfg(args):
     cfg = get_cfg()
-    # cuda context is initialized before creating dataloader, so we don't fork anymore
+    # The CUDA context exists before the data loader is made, so it must not fork workers.
     cfg.DATALOADER.NUM_WORKERS = 0
     add_pointrend_config(cfg)
     cfg.merge_from_file(args.config_file)
     cfg.merge_from_list(args.opts)
     cfg.freeze()
     return cfg
+
+
+def _save_torchscript(ts_model):
+    with PathManager.open(os.path.join(args.output, "model.ts"), "wb") as f:
+        torch.jit.save(ts_model, f)
+    dump_torchscript_IR(ts_model, args.output)
 
 
 def export_caffe2_tracing(cfg, torch_model, inputs):
@@ -44,22 +52,16 @@ def export_caffe2_tracing(cfg, torch_model, inputs):
     if args.format == "caffe2":
         caffe2_model = tracer.export_caffe2()
         caffe2_model.save_protobuf(args.output)
-        # draw the caffe2 graph
         caffe2_model.save_graph(os.path.join(args.output, "model.svg"), inputs=inputs)
         return caffe2_model
     elif args.format == "onnx":
         import onnx
 
-        onnx_model = tracer.export_onnx()
-        onnx.save(onnx_model, os.path.join(args.output, "model.onnx"))
+        onnx.save(tracer.export_onnx(), os.path.join(args.output, "model.onnx"))
     elif args.format == "torchscript":
-        ts_model = tracer.export_torchscript()
-        with PathManager.open(os.path.join(args.output, "model.ts"), "wb") as f:
-            torch.jit.save(ts_model, f)
-        dump_torchscript_IR(ts_model, args.output)
+        _save_torchscript(tracer.export_torchscript())
 
 
-# experimental. API not yet final
 def export_scripting(torch_model):
     assert TORCH_VERSION >= (1, 8)
     fields = {
@@ -75,8 +77,8 @@ def export_scripting(torch_model):
     assert args.format == "torchscript", "Scripting only supports torchscript format."
 
     class ScriptableAdapterBase(nn.Module):
-        # Use this adapter to workaround https://github.com/pytorch/pytorch/issues/46944
-        # by not retuning instances but dicts. Otherwise the exported model is not deployable
+        # Returns dicts: a scripted model that returns Instances cannot be deployed
+        # (https://github.com/pytorch/pytorch/issues/46944).
         def __init__(self):
             super().__init__()
             self.model = torch_model
@@ -96,37 +98,29 @@ def export_scripting(torch_model):
                 instances = self.model(inputs)
                 return [i.get_fields() for i in instances]
 
-    ts_model = scripting_with_instances(ScriptableAdapter(), fields)
-    with PathManager.open(os.path.join(args.output, "model.ts"), "wb") as f:
-        torch.jit.save(ts_model, f)
-    dump_torchscript_IR(ts_model, args.output)
-    # TODO inference in Python now missing postprocessing glue code
+    _save_torchscript(scripting_with_instances(ScriptableAdapter(), fields))
+    # No Python inference: the postprocessing of the scripted outputs is missing.
     return None
 
 
-# experimental. API not yet final
 def export_tracing(torch_model, inputs):
     assert TORCH_VERSION >= (1, 8)
     image = inputs[0]["image"]
-    inputs = [{"image": image}]  # remove other unused keys
+    inputs = [{"image": image}]
 
+    inference = None
     if isinstance(torch_model, GeneralizedRCNN):
 
         def inference(model, inputs):
-            # use do_postprocess=False so it returns ROI mask
+            # do_postprocess=False returns the masks of the ROIs.
             inst = model.inference(inputs, do_postprocess=False)[0]
             return [{"instances": inst}]
-
-    else:
-        inference = None  # assume that we just call the model directly
 
     traceable_model = TracingAdapter(torch_model, inputs, inference)
 
     if args.format == "torchscript":
         ts_model = torch.jit.trace(traceable_model, (image,))
-        with PathManager.open(os.path.join(args.output, "model.ts"), "wb") as f:
-            torch.jit.save(ts_model, f)
-        dump_torchscript_IR(ts_model, args.output)
+        _save_torchscript(ts_model)
     elif args.format == "onnx":
         with PathManager.open(os.path.join(args.output, "model.onnx"), "wb") as f:
             torch.onnx.export(traceable_model, (image,), f, opset_version=STABLE_ONNX_OPSET_VERSION)
@@ -139,10 +133,7 @@ def export_tracing(torch_model, inputs):
         return None
 
     def eval_wrapper(inputs):
-        """
-        The exported model does not contain the final resize step, which is typically
-        unused in deployment but needed for evaluation. We add it manually here.
-        """
+        # Adds the resize to the output resolution, which the exported model leaves out.
         input = inputs[0]
         instances = traceable_model.outputs_schema(ts_model(input["image"]))[0]["instances"]
         postprocessed = detector_postprocess(instances, input["height"], input["width"])
@@ -152,28 +143,18 @@ def export_tracing(torch_model, inputs):
 
 
 def get_sample_inputs(args):
-
     if args.sample_image is None:
-        # get a first batch from dataset
         data_loader = build_detection_test_loader(cfg, cfg.DATASETS.TEST[0])
-        first_batch = next(iter(data_loader))
-        return first_batch
-    else:
-        # get a sample data
-        original_image = detection_utils.read_image(args.sample_image, format=cfg.INPUT.FORMAT)
-        # Do same preprocessing as DefaultPredictor
-        aug = T.ResizeShortestEdge(
-            [cfg.INPUT.MIN_SIZE_TEST, cfg.INPUT.MIN_SIZE_TEST], cfg.INPUT.MAX_SIZE_TEST
-        )
-        height, width = original_image.shape[:2]
-        image = aug.get_transform(original_image).apply_image(original_image)
-        image = torch.as_tensor(image.astype("float32").transpose(2, 0, 1))
-
-        inputs = {"image": image, "height": height, "width": width}
-
-        # Sample ready
-        sample_inputs = [inputs]
-        return sample_inputs
+        return next(iter(data_loader))
+    original_image = detection_utils.read_image(args.sample_image, format=cfg.INPUT.FORMAT)
+    # The preprocessing of DefaultPredictor.
+    aug = T.ResizeShortestEdge(
+        [cfg.INPUT.MIN_SIZE_TEST, cfg.INPUT.MIN_SIZE_TEST], cfg.INPUT.MAX_SIZE_TEST
+    )
+    height, width = original_image.shape[:2]
+    image = aug.get_transform(original_image).apply_image(original_image)
+    image = torch.as_tensor(image.astype("float32").transpose(2, 0, 1))
+    return [{"image": image, "height": height, "width": width}]
 
 
 def main() -> None:
@@ -205,17 +186,15 @@ def main() -> None:
     logger = setup_logger()
     logger.info("Command line arguments: " + str(args))
     PathManager.mkdirs(args.output)
-    # Disable re-specialization on new shapes. Otherwise --run-eval will be slow
+    # Without re-specialization on new shapes --run-eval is much faster.
     torch._C._jit_set_bailout_depth(1)
 
     cfg = setup_cfg(args)
 
-    # create a torch model
     torch_model = build_model(cfg)
     DetectionCheckpointer(torch_model).resume_or_load(cfg.MODEL.WEIGHTS)
     torch_model.eval()
 
-    # convert and save model
     if args.export_method == "caffe2_tracing":
         sample_inputs = get_sample_inputs(args)
         exported_model = export_caffe2_tracing(cfg, torch_model, sample_inputs)
@@ -225,7 +204,6 @@ def main() -> None:
         sample_inputs = get_sample_inputs(args)
         exported_model = export_tracing(torch_model, sample_inputs)
 
-    # run evaluation with the converted model
     if args.run_eval:
         assert exported_model is not None, (
             "Python inference is not yet implemented for "
@@ -234,7 +212,7 @@ def main() -> None:
         logger.info("Running evaluation ... this takes a long time if you export to CPU.")
         dataset = cfg.DATASETS.TEST[0]
         data_loader = build_detection_test_loader(cfg, dataset)
-        # NOTE: hard-coded evaluator. change to the evaluator for your dataset
+        # The evaluator is fixed to COCO.
         evaluator = COCOEvaluator(dataset, output_dir=args.output)
         metrics = inference_on_dataset(exported_model, data_loader, evaluator)
         print_csv_format(metrics)
@@ -242,4 +220,4 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()  # pragma: no cover
+    main()

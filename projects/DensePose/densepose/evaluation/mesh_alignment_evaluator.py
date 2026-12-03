@@ -1,7 +1,4 @@
-# Copyright (c) Facebook, Inc. and its affiliates. All Rights Reserved
-
-# pyre-unsafe
-
+# Copyright (c) Facebook, Inc. and its affiliates.
 import json
 import logging
 from typing import List, Optional
@@ -12,57 +9,47 @@ from detectron2.utils.file_io import PathManager
 
 from densepose.structures.mesh import create_mesh
 
+_KEYVERTICES_URL = "https://dl.fbaipublicfiles.com/densepose/data/cse/mesh_keyvertices_v0.json"
+# normalization distance of the GPS score
+_GPS_SIGMA = 0.255
+
 
 class MeshAlignmentEvaluator:
-    """
-    Class for evaluation of 3D mesh alignment based on the learned vertex embeddings
-    """
-
     def __init__(self, embedder: nn.Module, mesh_names: Optional[List[str]]):
         self.embedder = embedder
-        # use the provided mesh names if not None and not an empty list
         self.mesh_names = mesh_names if mesh_names else embedder.mesh_names
         self.logger = logging.getLogger(__name__)
-        with PathManager.open(
-            "https://dl.fbaipublicfiles.com/densepose/data/cse/mesh_keyvertices_v0.json", "r"
-        ) as f:
+        with PathManager.open(_KEYVERTICES_URL, "r") as f:
             self.mesh_keyvertices = json.load(f)
 
     def evaluate(self):
+        """
+        Matches the key vertices of each mesh to the most similar vertices of
+        every other mesh. Returns the mean geodesic error to the key vertices
+        there, the mean GPS and {"GE" | "GPS": {mesh name: value}}.
+        """
         ge_per_mesh = {}
         gps_per_mesh = {}
-        for mesh_name_1 in self.mesh_names:
-            avg_errors = []
-            avg_gps = []
-            embeddings_1 = self.embedder(mesh_name_1)
-            keyvertices_1 = self.mesh_keyvertices[mesh_name_1]
-            keyvertex_names_1 = list(keyvertices_1.keys())
-            keyvertex_indices_1 = [keyvertices_1[name] for name in keyvertex_names_1]
-            for mesh_name_2 in self.mesh_names:
-                if mesh_name_1 == mesh_name_2:
+        for name_1 in self.mesh_names:
+            errors = []
+            scores = []
+            embeddings_1 = self.embedder(name_1)
+            keyvertices_1 = self.mesh_keyvertices[name_1]
+            for name_2 in self.mesh_names:
+                if name_1 == name_2:
                     continue
-                embeddings_2 = self.embedder(mesh_name_2)
-                keyvertices_2 = self.mesh_keyvertices[mesh_name_2]
-                sim_matrix_12 = embeddings_1[keyvertex_indices_1].mm(embeddings_2.T)
-                vertices_2_matching_keyvertices_1 = sim_matrix_12.argmax(axis=1)
-                mesh_2 = create_mesh(mesh_name_2, embeddings_2.device)
-                geodists = mesh_2.geodists[
-                    vertices_2_matching_keyvertices_1,
-                    [keyvertices_2[name] for name in keyvertex_names_1],
+                embeddings_2 = self.embedder(name_2)
+                keyvertices_2 = self.mesh_keyvertices[name_2]
+                similarity = embeddings_1[list(keyvertices_1.values())].mm(embeddings_2.T)
+                geodists = create_mesh(name_2, embeddings_2.device).geodists[
+                    similarity.argmax(axis=1), [keyvertices_2[key] for key in keyvertices_1]
                 ]
-                Current_Mean_Distances = 0.255
-                gps = (-(geodists**2) / (2 * (Current_Mean_Distances**2))).exp()
-                avg_errors.append(geodists.mean().item())
-                avg_gps.append(gps.mean().item())
-
-            ge_mean = torch.as_tensor(avg_errors).mean().item()
-            gps_mean = torch.as_tensor(avg_gps).mean().item()
-            ge_per_mesh[mesh_name_1] = ge_mean
-            gps_per_mesh[mesh_name_1] = gps_mean
-        ge_mean_global = torch.as_tensor(list(ge_per_mesh.values())).mean().item()
-        gps_mean_global = torch.as_tensor(list(gps_per_mesh.values())).mean().item()
-        per_mesh_metrics = {
-            "GE": ge_per_mesh,
-            "GPS": gps_per_mesh,
-        }
-        return ge_mean_global, gps_mean_global, per_mesh_metrics
+                errors.append(geodists.mean().item())
+                scores.append((-(geodists**2) / (2 * _GPS_SIGMA**2)).exp().mean().item())
+            ge_per_mesh[name_1] = torch.as_tensor(errors).mean().item()
+            gps_per_mesh[name_1] = torch.as_tensor(scores).mean().item()
+        return (
+            torch.as_tensor(list(ge_per_mesh.values())).mean().item(),
+            torch.as_tensor(list(gps_per_mesh.values())).mean().item(),
+            {"GE": ge_per_mesh, "GPS": gps_per_mesh},
+        )

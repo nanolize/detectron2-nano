@@ -1,11 +1,11 @@
-from detectron2.model_zoo import get_config
 from torch import nn
+
+from detectron2.model_zoo.model_zoo import get_config
 
 model = get_config("common/models/retinanet.py").model
 model.backbone.bottom_up.freeze_at = 2
 
-# The head will overwrite string "SyncBN" to use domain-specific BN, so we
-# provide a class here to use shared BN in training.
+# The head replaces the string "SyncBN" by domain-specific BN; the class gives shared BN in training.
 model.head.norm = nn.SyncBatchNorm2d
 
 dataloader = get_config("common/data/coco.py").dataloader

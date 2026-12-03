@@ -6,17 +6,16 @@ import glob
 import logging
 import os
 import sys
-from typing import Any, ClassVar, Dict, List
 import torch
 
-from detectron2.config import CfgNode, get_cfg
+from detectron2.config.config import get_cfg
 from detectron2.data.detection_utils import read_image
 from detectron2.engine.defaults import DefaultPredictor
-from detectron2.structures.instances import Instances
 from detectron2.utils.logger import setup_logger
 
-from densepose import add_densepose_config
-from densepose.structures import DensePoseChartPredictorOutput, DensePoseEmbeddingPredictorOutput
+from densepose.config import add_densepose_config
+from densepose.structures.chart import DensePoseChartPredictorOutput
+from densepose.structures.cse import DensePoseEmbeddingPredictorOutput
 from densepose.utils.logger import verbosity_to_level
 from densepose.vis.base import CompoundVisualizer
 from densepose.vis.bounding_box import ScoredBoundingBoxVisualizer
@@ -48,12 +47,26 @@ DOC = """Apply Net - a tool to print / visualize DensePose results
 LOGGER_NAME = "apply_net"
 logger = logging.getLogger(LOGGER_NAME)
 
-_ACTION_REGISTRY: Dict[str, "Action"] = {}
+_ACTION_REGISTRY = {}
+
+
+def _makedirs_for(fname: str):
+    out_dir = os.path.dirname(fname)
+    if len(out_dir) > 0 and not os.path.exists(out_dir):
+        os.makedirs(out_dir)
 
 
 class Action:
+    """A subcommand: subclasses set COMMAND and HELP and are registered with `register_action`."""
+
     @classmethod
-    def add_arguments(cls: type, parser: argparse.ArgumentParser):
+    def add_parser(cls, subparsers):
+        parser = subparsers.add_parser(cls.COMMAND, help=cls.HELP)
+        cls.add_arguments(parser)
+        parser.set_defaults(func=cls.execute)
+
+    @classmethod
+    def add_arguments(cls, parser):
         parser.add_argument(
             "-v",
             "--verbosity",
@@ -62,18 +75,14 @@ class Action:
         )
 
 
-def register_action(cls: type):
-    """
-    Decorator for action classes to automate action registration
-    """
-    global _ACTION_REGISTRY
+def register_action(cls):
     _ACTION_REGISTRY[cls.COMMAND] = cls
     return cls
 
 
 class InferenceAction(Action):
     @classmethod
-    def add_arguments(cls: type, parser: argparse.ArgumentParser):
+    def add_arguments(cls, parser):
         super(InferenceAction, cls).add_arguments(parser)
         parser.add_argument("cfg", metavar="<config>", help="Config file")
         parser.add_argument("model", metavar="<model>", help="Model file")
@@ -86,10 +95,9 @@ class InferenceAction(Action):
         )
 
     @classmethod
-    def execute(cls: type, args: argparse.Namespace):
+    def execute(cls, args):
         logger.info(f"Loading config from {args.cfg}")
-        opts = []
-        cfg = cls.setup_config(args.cfg, args.model, args, opts)
+        cfg = cls.setup_config(args.cfg, args.model, args, [])
         logger.info(f"Loading model from {args.model}")
         predictor = DefaultPredictor(cfg)
         logger.info(f"Loading data from {args.input}")
@@ -99,7 +107,7 @@ class InferenceAction(Action):
             return
         context = cls.create_context(args, cfg)
         for file_name in file_list:
-            img = read_image(file_name, format="BGR")  # predictor expects BGR image.
+            img = read_image(file_name, format="BGR")
             with torch.no_grad():
                 outputs = predictor(img)["instances"]
                 cls.execute_on_outputs(context, {"file_name": file_name, "image": img}, outputs)
@@ -107,7 +115,7 @@ class InferenceAction(Action):
 
     @classmethod
     def setup_config(
-        cls: type, config_fpath: str, model_fpath: str, args: argparse.Namespace, opts: List[str]
+        cls, config_fpath, model_fpath, args, opts
     ):
         cfg = get_cfg()
         add_densepose_config(cfg)
@@ -120,36 +128,23 @@ class InferenceAction(Action):
         return cfg
 
     @classmethod
-    def _get_input_file_list(cls: type, input_spec: str):
+    def _get_input_file_list(cls, input_spec):
+        """`input_spec` is a directory, a file or a glob pattern."""
         if os.path.isdir(input_spec):
-            file_list = [
-                os.path.join(input_spec, fname)
-                for fname in os.listdir(input_spec)
-                if os.path.isfile(os.path.join(input_spec, fname))
-            ]
-        elif os.path.isfile(input_spec):
-            file_list = [input_spec]
-        else:
-            file_list = glob.glob(input_spec)
-        return file_list
+            paths = [os.path.join(input_spec, fname) for fname in os.listdir(input_spec)]
+            return [path for path in paths if os.path.isfile(path)]
+        if os.path.isfile(input_spec):
+            return [input_spec]
+        return glob.glob(input_spec)
 
 
 @register_action
 class DumpAction(InferenceAction):
-    """
-    Dump action that outputs results to a pickle file
-    """
-
-    COMMAND: ClassVar[str] = "dump"
+    COMMAND = "dump"
+    HELP = "Dump model outputs to a file."
 
     @classmethod
-    def add_parser(cls: type, subparsers: argparse._SubParsersAction):
-        parser = subparsers.add_parser(cls.COMMAND, help="Dump model outputs to a file.")
-        cls.add_arguments(parser)
-        parser.set_defaults(func=cls.execute)
-
-    @classmethod
-    def add_arguments(cls: type, parser: argparse.ArgumentParser):
+    def add_arguments(cls, parser):
         super(DumpAction, cls).add_arguments(parser)
         parser.add_argument(
             "--output",
@@ -160,7 +155,7 @@ class DumpAction(InferenceAction):
 
     @classmethod
     def execute_on_outputs(
-        cls: type, context: Dict[str, Any], entry: Dict[str, Any], outputs: Instances
+        cls, context, entry, outputs
     ):
         image_fpath = entry["file_name"]
         logger.info(f"Processing {image_fpath}")
@@ -178,16 +173,13 @@ class DumpAction(InferenceAction):
         context["results"].append(result)
 
     @classmethod
-    def create_context(cls: type, args: argparse.Namespace, cfg: CfgNode):
-        context = {"results": [], "out_fname": args.output}
-        return context
+    def create_context(cls, args, cfg):
+        return {"results": [], "out_fname": args.output}
 
     @classmethod
-    def postexecute(cls: type, context: Dict[str, Any]):
+    def postexecute(cls, context):
         out_fname = context["out_fname"]
-        out_dir = os.path.dirname(out_fname)
-        if len(out_dir) > 0 and not os.path.exists(out_dir):
-            os.makedirs(out_dir)
+        _makedirs_for(out_fname)
         with open(out_fname, "wb") as hFile:
             torch.save(context["results"], hFile)
             logger.info(f"Output saved to {out_fname}")
@@ -195,12 +187,9 @@ class DumpAction(InferenceAction):
 
 @register_action
 class ShowAction(InferenceAction):
-    """
-    Show action that visualizes selected entries on an image
-    """
-
-    COMMAND: ClassVar[str] = "show"
-    VISUALIZERS: ClassVar[Dict[str, object]] = {
+    COMMAND = "show"
+    HELP = "Visualize selected entries"
+    VISUALIZERS = {
         "dp_contour": DensePoseResultsContourVisualizer,
         "dp_segm": DensePoseResultsFineSegmentationVisualizer,
         "dp_u": DensePoseResultsUVisualizer,
@@ -212,13 +201,7 @@ class ShowAction(InferenceAction):
     }
 
     @classmethod
-    def add_parser(cls: type, subparsers: argparse._SubParsersAction):
-        parser = subparsers.add_parser(cls.COMMAND, help="Visualize selected entries")
-        cls.add_arguments(parser)
-        parser.set_defaults(func=cls.execute)
-
-    @classmethod
-    def add_arguments(cls: type, parser: argparse.ArgumentParser):
+    def add_arguments(cls, parser):
         super(ShowAction, cls).add_arguments(parser)
         parser.add_argument(
             "visualizations",
@@ -257,74 +240,57 @@ class ShowAction(InferenceAction):
 
     @classmethod
     def setup_config(
-        cls: type, config_fpath: str, model_fpath: str, args: argparse.Namespace, opts: List[str]
+        cls, config_fpath, model_fpath, args, opts
     ):
-        opts.append("MODEL.ROI_HEADS.SCORE_THRESH_TEST")
-        opts.append(str(args.min_score))
+        opts += ["MODEL.ROI_HEADS.SCORE_THRESH_TEST", str(args.min_score)]
         if args.nms_thresh is not None:
-            opts.append("MODEL.ROI_HEADS.NMS_THRESH_TEST")
-            opts.append(str(args.nms_thresh))
-        cfg = super(ShowAction, cls).setup_config(config_fpath, model_fpath, args, opts)
-        return cfg
+            opts += ["MODEL.ROI_HEADS.NMS_THRESH_TEST", str(args.nms_thresh)]
+        return super(ShowAction, cls).setup_config(config_fpath, model_fpath, args, opts)
 
     @classmethod
     def execute_on_outputs(
-        cls: type, context: Dict[str, Any], entry: Dict[str, Any], outputs: Instances
+        cls, context, entry, outputs
     ):
         import cv2
         import numpy as np
 
-        visualizer = context["visualizer"]
-        extractor = context["extractor"]
         image_fpath = entry["file_name"]
         logger.info(f"Processing {image_fpath}")
         image = cv2.cvtColor(entry["image"], cv2.COLOR_BGR2GRAY)
         image = np.tile(image[:, :, np.newaxis], [1, 1, 3])
-        data = extractor(outputs)
-        image_vis = visualizer.visualize(image, data)
-        entry_idx = context["entry_idx"] + 1
-        out_fname = cls._get_out_fname(entry_idx, context["out_fname"])
-        out_dir = os.path.dirname(out_fname)
-        if len(out_dir) > 0 and not os.path.exists(out_dir):
-            os.makedirs(out_dir)
+        data = context["extractor"](outputs)
+        image_vis = context["visualizer"].visualize(image, data)
+        context["entry_idx"] += 1
+        out_fname = cls._get_out_fname(context["entry_idx"], context["out_fname"])
+        _makedirs_for(out_fname)
         cv2.imwrite(out_fname, image_vis)
         logger.info(f"Output saved to {out_fname}")
-        context["entry_idx"] += 1
 
     @classmethod
-    def postexecute(cls: type, context: Dict[str, Any]):
+    def postexecute(cls, context):
         pass
 
     @classmethod
-    def _get_out_fname(cls: type, entry_idx: int, fname_base: str):
+    def _get_out_fname(cls, entry_idx, fname_base):
         base, ext = os.path.splitext(fname_base)
         return base + ".{0:04d}".format(entry_idx) + ext
 
     @classmethod
-    def create_context(cls: type, args: argparse.Namespace, cfg: CfgNode) -> Dict[str, Any]:
-        vis_specs = args.visualizations.split(",")
-        visualizers = []
-        extractors = []
-        for vis_spec in vis_specs:
-            texture_atlas = get_texture_atlas(args.texture_atlas)
-            texture_atlases_dict = get_texture_atlases(args.texture_atlases_map)
-            vis = cls.VISUALIZERS[vis_spec](
-                cfg=cfg,
-                texture_atlas=texture_atlas,
-                texture_atlases_dict=texture_atlases_dict,
+    def create_context(cls, args, cfg):
+        texture_atlas = get_texture_atlas(args.texture_atlas)
+        texture_atlases_dict = get_texture_atlases(args.texture_atlases_map)
+        visualizers = [
+            cls.VISUALIZERS[vis_spec](
+                cfg=cfg, texture_atlas=texture_atlas, texture_atlases_dict=texture_atlases_dict
             )
-            visualizers.append(vis)
-            extractor = create_extractor(vis)
-            extractors.append(extractor)
-        visualizer = CompoundVisualizer(visualizers)
-        extractor = CompoundExtractor(extractors)
-        context = {
-            "extractor": extractor,
-            "visualizer": visualizer,
+            for vis_spec in args.visualizations.split(",")
+        ]
+        return {
+            "extractor": CompoundExtractor([create_extractor(vis) for vis in visualizers]),
+            "visualizer": CompoundVisualizer(visualizers),
             "out_fname": args.output,
             "entry_idx": 0,
         }
-        return context
 
 
 def create_argument_parser() -> argparse.ArgumentParser:
@@ -334,7 +300,7 @@ def create_argument_parser() -> argparse.ArgumentParser:
     )
     parser.set_defaults(func=lambda _: parser.print_help(sys.stdout))
     subparsers = parser.add_subparsers(title="Actions")
-    for _, action in _ACTION_REGISTRY.items():
+    for action in _ACTION_REGISTRY.values():
         action.add_parser(subparsers)
     return parser
 
@@ -342,10 +308,9 @@ def create_argument_parser() -> argparse.ArgumentParser:
 def main():
     parser = create_argument_parser()
     args = parser.parse_args()
-    verbosity = getattr(args, "verbosity", None)
     global logger
     logger = setup_logger(name=LOGGER_NAME)
-    logger.setLevel(verbosity_to_level(verbosity))
+    logger.setLevel(verbosity_to_level(getattr(args, "verbosity", None)))
     args.func(args)
 
 

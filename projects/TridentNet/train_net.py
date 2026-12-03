@@ -1,17 +1,11 @@
 #!/usr/bin/env python3
 # Copyright (c) Facebook, Inc. and its affiliates.
-
-"""
-TridentNet Training Script.
-
-This script is a simplified version of the training script in detectron2/tools.
-"""
-
 import os
 
 from detectron2.checkpoint import DetectionCheckpointer
 from detectron2.config import get_cfg
-from detectron2.engine import DefaultTrainer, default_argument_parser, default_setup, launch
+from detectron2.engine.defaults import DefaultTrainer, default_argument_parser, default_setup
+from detectron2.engine.launch import launch
 from detectron2.evaluation import COCOEvaluator
 
 from tridentnet import add_tridentnet_config
@@ -26,9 +20,6 @@ class Trainer(DefaultTrainer):
 
 
 def setup(args):
-    """
-    Create configs and perform basic setups.
-    """
     cfg = get_cfg()
     add_tridentnet_config(cfg)
     cfg.merge_from_file(args.config_file)
@@ -40,15 +31,12 @@ def setup(args):
 
 def main(args):
     cfg = setup(args)
-
     if args.eval_only:
         model = Trainer.build_model(cfg)
         DetectionCheckpointer(model, save_dir=cfg.OUTPUT_DIR).resume_or_load(
             cfg.MODEL.WEIGHTS, resume=args.resume
         )
-        res = Trainer.test(cfg, model)
-        return res
-
+        return Trainer.test(cfg, model)
     trainer = Trainer(cfg)
     trainer.resume_or_load(resume=args.resume)
     return trainer.train()
@@ -68,4 +56,4 @@ def invoke_main() -> None:
 
 
 if __name__ == "__main__":
-    invoke_main()  # pragma: no cover
+    invoke_main()

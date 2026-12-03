@@ -4,4 +4,4 @@ from .mask_head import PointRendMaskHead, ImplicitPointRendMaskHead
 from .semantic_seg import PointRendSemSegHead
 from .color_augmentation import ColorAugSSDTransform
 
-from . import roi_heads as _  # only registration
+from . import roi_heads as _  # registers PointRendROIHeads

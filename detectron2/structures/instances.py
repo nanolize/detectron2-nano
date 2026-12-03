@@ -1,4 +1,3 @@
-# Copyright (c) Facebook, Inc. and its affiliates.
 import itertools
 import warnings
 from typing import Any, Dict, List, Tuple, Union
@@ -7,33 +6,9 @@ import torch
 
 class Instances:
     """
-    This class represents a list of instances in an image.
-    It stores the attributes of instances (e.g., boxes, masks, labels, scores) as "fields".
-    All fields must have the same ``__len__`` which is the number of instances.
-
-    All other (non-field) attributes of this class are considered private:
-    they must start with '_' and are not modifiable by a user.
-
-    Some basic usage:
-
-    1. Set/get/check a field:
-
-       .. code-block:: python
-
-          instances.gt_boxes = Boxes(...)
-          print(instances.pred_masks)  # a tensor of shape (N, H, W)
-          print('gt_masks' in instances)
-
-    2. ``len(instances)`` returns the number of instances
-    3. Indexing: ``instances[indices]`` will apply the indexing on all the fields
-       and returns a new :class:`Instances`.
-       Typically, ``indices`` is a integer vector of indices,
-       or a binary mask of length ``num_instances``
-
-       .. code-block:: python
-
-          category_3_detections = instances[instances.pred_classes == 3]
-          confident_detections = instances[instances.scores > 0.9]
+    The instances of one image as named "fields" (boxes, masks, scores ...) of the same
+    length. Fields are set and read as attributes; attributes that are not fields start
+    with '_'. Indexing applies to every field.
     """
 
     def __init__(self, image_size: Tuple[int, int], **kwargs: Any):
@@ -49,10 +24,7 @@ class Instances:
 
     @property
     def image_size(self) -> Tuple[int, int]:
-        """
-        Returns:
-            tuple: height, width
-        """
+        """(height, width)"""
         return self._image_size
 
     def __setattr__(self, name: str, val: Any) -> None:
@@ -67,11 +39,7 @@ class Instances:
         return self._fields[name]
 
     def set(self, name: str, value: Any) -> None:
-        """
-        Set the field named `name` to `value`.
-        The length of `value` must be the number of instances,
-        and must agree with other existing fields in this object.
-        """
+        """Sets a field; its length has to agree with the existing fields."""
         with warnings.catch_warnings(record=True):
             data_len = len(value)
         if len(self._fields):
@@ -81,69 +49,39 @@ class Instances:
         self._fields[name] = value
 
     def has(self, name: str) -> bool:
-        """
-        Returns:
-            bool: whether the field called `name` exists.
-        """
         return name in self._fields
 
     def remove(self, name: str) -> None:
-        """
-        Remove the field called `name`.
-        """
         del self._fields[name]
 
     def get(self, name: str) -> Any:
-        """
-        Returns the field called `name`.
-        """
         return self._fields[name]
 
     def get_fields(self) -> Dict[str, Any]:
-        """
-        Returns:
-            dict: a dict which maps names (str) to data of the fields
-
-        Modifying the returned dict will modify this instance.
-        """
+        """Returns the dict of the fields itself: changing it changes this object."""
         return self._fields
 
-    # Tensor-like methods
-    def to(self, *args: Any, **kwargs: Any) -> "Instances":
-        """
-        Returns:
-            Instances: all fields are called with a `to(device)`, if the field has this method.
-        """
+    def _map_fields(self, func) -> "Instances":
         ret = Instances(self._image_size)
         for k, v in self._fields.items():
-            if hasattr(v, "to"):
-                v = v.to(*args, **kwargs)
-            ret.set(k, v)
+            ret.set(k, func(v))
         return ret
 
-    def __getitem__(self, item: Union[int, slice, torch.BoolTensor]) -> "Instances":
-        """
-        Args:
-            item: an index-like object and will be used to index all the fields.
+    def to(self, *args: Any, **kwargs: Any) -> "Instances":
+        """Applies `to(...)` to every field that has this method."""
+        return self._map_fields(lambda v: v.to(*args, **kwargs) if hasattr(v, "to") else v)
 
-        Returns:
-            If `item` is a string, return the data in the corresponding field.
-            Otherwise, returns an `Instances` where all fields are indexed by `item`.
-        """
+    def __getitem__(self, item: Union[int, slice, torch.BoolTensor]) -> "Instances":
+        """Indexes every field by `item`; an int keeps one instance."""
         if type(item) is int:
             if item >= len(self) or item < -len(self):
                 raise IndexError("Instances index out of range!")
-            else:
-                item = slice(item, None, len(self))
-
-        ret = Instances(self._image_size)
-        for k, v in self._fields.items():
-            ret.set(k, v[item])
-        return ret
+            item = slice(item, None, len(self))
+        return self._map_fields(lambda v: v[item])
 
     def __len__(self) -> int:
         for v in self._fields.values():
-            # use __len__ because len() has to be int and is not friendly to tracing
+            # __len__(), because len() has to return an int, which breaks tracing.
             return v.__len__()
         raise NotImplementedError("Empty Instances does not support __len__!")
 
@@ -152,20 +90,14 @@ class Instances:
 
     @staticmethod
     def cat(instance_lists: List["Instances"]) -> "Instances":
-        """
-        Args:
-            instance_lists (list[Instances])
-
-        Returns:
-            Instances
-        """
+        """Concatenates field by field: tensors, lists, or types with a `cat` method."""
         assert all(isinstance(i, Instances) for i in instance_lists)
         assert len(instance_lists) > 0
         if len(instance_lists) == 1:
             return instance_lists[0]
 
         image_size = instance_lists[0].image_size
-        if not isinstance(image_size, torch.Tensor):  # could be a tensor in tracing
+        if not isinstance(image_size, torch.Tensor):  # it can be a tensor in tracing
             for i in instance_lists[1:]:
                 assert i.image_size == image_size
         ret = Instances(image_size)
@@ -184,11 +116,11 @@ class Instances:
         return ret
 
     def __str__(self) -> str:
-        s = self.__class__.__name__ + "("
-        s += "num_instances={}, ".format(len(self))
-        s += "image_height={}, ".format(self._image_size[0])
-        s += "image_width={}, ".format(self._image_size[1])
-        s += "fields=[{}])".format(", ".join((f"{k}: {v}" for k, v in self._fields.items())))
-        return s
+        fields = ", ".join(f"{k}: {v}" for k, v in self._fields.items())
+        return (
+            f"{self.__class__.__name__}(num_instances={len(self)}, "
+            f"image_height={self._image_size[0]}, image_width={self._image_size[1]}, "
+            f"fields=[{fields}])"
+        )
 
     __repr__ = __str__

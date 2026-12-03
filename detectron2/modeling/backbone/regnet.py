@@ -1,16 +1,12 @@
 # Copyright (c) Facebook, Inc. and its affiliates. All Rights Reserved
-"""
-Implementation of RegNet models from :paper:`dds` and :paper:`scaling`.
-
-This code is adapted from https://github.com/facebookresearch/pycls with minimal modifications.
-Some code duplication exists between RegNet and ResNets (e.g., ResStem) in order to simplify
-model loading.
-"""
+# The module names are those of https://github.com/facebookresearch/pycls, so that its
+# converted weights load.
 
 import numpy as np
 from torch import nn
 
-from detectron2.layers import CNNBlockBase, ShapeSpec, get_norm
+from detectron2.layers.batch_norm import get_norm
+from detectron2.layers.blocks import CNNBlockBase
 
 from .backbone import Backbone
 
@@ -26,27 +22,21 @@ __all__ = [
 
 
 def conv2d(w_in, w_out, k, *, stride=1, groups=1, bias=False):
-    """Helper for building a conv2d layer."""
     assert k % 2 == 1, "Only odd size kernels supported to avoid padding issues."
-    s, p, g, b = stride, (k - 1) // 2, groups, bias
-    return nn.Conv2d(w_in, w_out, k, stride=s, padding=p, groups=g, bias=b)
+    return nn.Conv2d(w_in, w_out, k, stride=stride, padding=(k - 1) // 2, groups=groups, bias=bias)
 
 
 def gap2d():
-    """Helper for building a global average pooling layer."""
     return nn.AdaptiveAvgPool2d((1, 1))
 
 
 def pool2d(k, *, stride=1):
-    """Helper for building a pool2d layer."""
     assert k % 2 == 1, "Only odd size kernels supported to avoid padding issues."
     return nn.MaxPool2d(k, stride=stride, padding=(k - 1) // 2)
 
 
 def init_weights(m):
-    """Performs ResNet-style weight initialization."""
     if isinstance(m, nn.Conv2d):
-        # Note that there is no bias due to BN
         fan_out = m.kernel_size[0] * m.kernel_size[1] * m.out_channels
         m.weight.data.normal_(mean=0.0, std=np.sqrt(2.0 / fan_out))
     elif isinstance(m, nn.BatchNorm2d):
@@ -57,9 +47,21 @@ def init_weights(m):
         m.bias.data.zero_()
 
 
-class ResStem(CNNBlockBase):
-    """ResNet stem for ImageNet: 7x7, BN, AF, MaxPool."""
+def _run_children(module, x):
+    for layer in module.children():
+        x = layer(x)
+    return x
 
+
+def _conv_bn_af(module, prefix, w_in, w_out, k, norm, activation_class=None, **conv_args):
+    """Adds conv "<prefix>", norm "<prefix>_bn" and, with an activation, "<prefix>_af" to module."""
+    setattr(module, prefix, conv2d(w_in, w_out, k, **conv_args))
+    setattr(module, prefix + "_bn", get_norm(norm, w_out))
+    if activation_class is not None:
+        setattr(module, prefix + "_af", activation_class())
+
+
+class ResStem(CNNBlockBase):
     def __init__(self, w_in, w_out, norm, activation_class):
         super().__init__(w_in, w_out, 4)
         self.conv = conv2d(w_in, w_out, 7, stride=2)
@@ -68,14 +70,10 @@ class ResStem(CNNBlockBase):
         self.pool = pool2d(3, stride=2)
 
     def forward(self, x):
-        for layer in self.children():
-            x = layer(x)
-        return x
+        return _run_children(self, x)
 
 
 class SimpleStem(CNNBlockBase):
-    """Simple stem for ImageNet: 3x3, BN, AF."""
-
     def __init__(self, w_in, w_out, norm, activation_class):
         super().__init__(w_in, w_out, 2)
         self.conv = conv2d(w_in, w_out, 3, stride=2)
@@ -83,14 +81,10 @@ class SimpleStem(CNNBlockBase):
         self.af = activation_class()
 
     def forward(self, x):
-        for layer in self.children():
-            x = layer(x)
-        return x
+        return _run_children(self, x)
 
 
 class SE(nn.Module):
-    """Squeeze-and-Excitation (SE) block: AvgPool, FC, Act, FC, Sigmoid."""
-
     def __init__(self, w_in, w_se, activation_class):
         super().__init__()
         self.avg_pool = gap2d()
@@ -106,119 +100,95 @@ class SE(nn.Module):
 
 
 class VanillaBlock(CNNBlockBase):
-    """Vanilla block: [3x3 conv, BN, Relu] x2."""
-
     def __init__(self, w_in, w_out, stride, norm, activation_class, _params):
         super().__init__(w_in, w_out, stride)
-        self.a = conv2d(w_in, w_out, 3, stride=stride)
-        self.a_bn = get_norm(norm, w_out)
-        self.a_af = activation_class()
-        self.b = conv2d(w_out, w_out, 3)
-        self.b_bn = get_norm(norm, w_out)
-        self.b_af = activation_class()
+        _conv_bn_af(self, "a", w_in, w_out, 3, norm, activation_class, stride=stride)
+        _conv_bn_af(self, "b", w_out, w_out, 3, norm, activation_class)
 
     def forward(self, x):
-        for layer in self.children():
-            x = layer(x)
-        return x
+        return _run_children(self, x)
 
 
 class BasicTransform(nn.Module):
-    """Basic transformation: [3x3 conv, BN, Relu] x2."""
-
     def __init__(self, w_in, w_out, stride, norm, activation_class, _params):
         super().__init__()
-        self.a = conv2d(w_in, w_out, 3, stride=stride)
-        self.a_bn = get_norm(norm, w_out)
-        self.a_af = activation_class()
-        self.b = conv2d(w_out, w_out, 3)
-        self.b_bn = get_norm(norm, w_out)
+        _conv_bn_af(self, "a", w_in, w_out, 3, norm, activation_class, stride=stride)
+        _conv_bn_af(self, "b", w_out, w_out, 3, norm)
         self.b_bn.final_bn = True
 
     def forward(self, x):
-        for layer in self.children():
-            x = layer(x)
-        return x
-
-
-class ResBasicBlock(CNNBlockBase):
-    """Residual basic block: x + f(x), f = basic transform."""
-
-    def __init__(self, w_in, w_out, stride, norm, activation_class, params):
-        super().__init__(w_in, w_out, stride)
-        self.proj, self.bn = None, None
-        if (w_in != w_out) or (stride != 1):
-            self.proj = conv2d(w_in, w_out, 1, stride=stride)
-            self.bn = get_norm(norm, w_out)
-        self.f = BasicTransform(w_in, w_out, stride, norm, activation_class, params)
-        self.af = activation_class()
-
-    def forward(self, x):
-        x_p = self.bn(self.proj(x)) if self.proj else x
-        return self.af(x_p + self.f(x))
+        return _run_children(self, x)
 
 
 class BottleneckTransform(nn.Module):
-    """Bottleneck transformation: 1x1, 3x3 [+SE], 1x1."""
+    """params: "bot_mul" is the width of the 3x3 conv relative to w_out, "group_w" its group
+    width, and "se_r" the width of the squeeze-and-excitation relative to w_in (0: none)."""
 
     def __init__(self, w_in, w_out, stride, norm, activation_class, params):
         super().__init__()
         w_b = int(round(w_out * params["bot_mul"]))
         w_se = int(round(w_in * params["se_r"]))
         groups = w_b // params["group_w"]
-        self.a = conv2d(w_in, w_b, 1)
-        self.a_bn = get_norm(norm, w_b)
-        self.a_af = activation_class()
-        self.b = conv2d(w_b, w_b, 3, stride=stride, groups=groups)
-        self.b_bn = get_norm(norm, w_b)
-        self.b_af = activation_class()
+        _conv_bn_af(self, "a", w_in, w_b, 1, norm, activation_class)
+        _conv_bn_af(self, "b", w_b, w_b, 3, norm, activation_class, stride=stride, groups=groups)
         self.se = SE(w_b, w_se, activation_class) if w_se else None
-        self.c = conv2d(w_b, w_out, 1)
-        self.c_bn = get_norm(norm, w_out)
+        _conv_bn_af(self, "c", w_b, w_out, 1, norm)
         self.c_bn.final_bn = True
 
     def forward(self, x):
-        for layer in self.children():
-            x = layer(x)
-        return x
+        return _run_children(self, x)
+
+
+def _init_res_block(block, transform_class, w_in, w_out, stride, norm, activation_class, params):
+    """Sets up x + F(x), with a 1x1 projection of x where shape or stride change."""
+    block.proj, block.bn = None, None
+    if (w_in != w_out) or (stride != 1):
+        block.proj = conv2d(w_in, w_out, 1, stride=stride)
+        block.bn = get_norm(norm, w_out)
+    block.f = transform_class(w_in, w_out, stride, norm, activation_class, params)
+    block.af = activation_class()
+
+
+def _res_forward(block, x):
+    x_p = block.bn(block.proj(x)) if block.proj else x
+    return block.af(x_p + block.f(x))
+
+
+class ResBasicBlock(CNNBlockBase):
+    def __init__(self, w_in, w_out, stride, norm, activation_class, params):
+        super().__init__(w_in, w_out, stride)
+        _init_res_block(self, BasicTransform, w_in, w_out, stride, norm, activation_class, params)
+
+    def forward(self, x):
+        return _res_forward(self, x)
 
 
 class ResBottleneckBlock(CNNBlockBase):
-    """Residual bottleneck block: x + f(x), f = bottleneck transform."""
-
     def __init__(self, w_in, w_out, stride, norm, activation_class, params):
         super().__init__(w_in, w_out, stride)
-        self.proj, self.bn = None, None
-        if (w_in != w_out) or (stride != 1):
-            self.proj = conv2d(w_in, w_out, 1, stride=stride)
-            self.bn = get_norm(norm, w_out)
-        self.f = BottleneckTransform(w_in, w_out, stride, norm, activation_class, params)
-        self.af = activation_class()
+        _init_res_block(
+            self, BottleneckTransform, w_in, w_out, stride, norm, activation_class, params
+        )
 
     def forward(self, x):
-        x_p = self.bn(self.proj(x)) if self.proj else x
-        return self.af(x_p + self.f(x))
+        return _res_forward(self, x)
 
 
 class AnyStage(nn.Module):
-    """AnyNet stage (sequence of blocks w/ the same output shape)."""
-
     def __init__(self, w_in, w_out, stride, d, block_class, norm, activation_class, params):
         super().__init__()
         for i in range(d):
-            block = block_class(w_in, w_out, stride, norm, activation_class, params)
-            self.add_module("b{}".format(i + 1), block)
+            self.add_module(
+                "b{}".format(i + 1),
+                block_class(w_in, w_out, stride, norm, activation_class, params),
+            )
             stride, w_in = 1, w_out
 
     def forward(self, x):
-        for block in self.children():
-            x = block(x)
-        return x
+        return _run_children(self, x)
 
 
 class AnyNet(Backbone):
-    """AnyNet model. See :paper:`dds`."""
-
     def __init__(
         self,
         *,
@@ -236,36 +206,8 @@ class AnyNet(Backbone):
         norm="BN",
         out_features=None,
     ):
-        """
-        Args:
-            stem_class (callable): A callable taking 4 arguments (channels in, channels out,
-                normalization, callable returning an activation function) that returns another
-                callable implementing the stem module.
-            stem_width (int): The number of output channels that the stem produces.
-            block_class (callable): A callable taking 6 arguments (channels in, channels out,
-                stride, normalization, callable returning an activation function, a dict of
-                block-specific parameters) that returns another callable implementing the repeated
-                block module.
-            depths (list[int]): Number of blocks in each stage.
-            widths (list[int]): For each stage, the number of output channels of each block.
-            group_widths (list[int]): For each stage, the number of channels per group in group
-                convolution, if the block uses group convolution.
-            strides (list[int]): The stride that each network stage applies to its input.
-            bottleneck_ratios (list[float]): For each stage, the ratio of the number of bottleneck
-                channels to the number of block input channels (or, equivalently, output channels),
-                if the block uses a bottleneck.
-            se_ratio (float): The ratio of the number of channels used inside the squeeze-excitation
-                (SE) module to it number of input channels, if SE the block uses SE.
-            activation_class (callable): A callable taking no arguments that returns another
-                callable implementing an activation function.
-            freeze_at (int): The number of stages at the beginning to freeze.
-                see :meth:`freeze` for detailed explanation.
-            norm (str or callable): normalization for all conv layers.
-                See :func:`layers.get_norm` for supported format.
-            out_features (list[str]): name of the layers whose outputs should
-                be returned in forward. RegNet's use "stem" and "s1", "s2", etc for the stages after
-                the stem. If None, will return the output of the last layer.
-        """
+        """depths, widths, group_widths, strides and bottleneck_ratios hold one value per
+        stage; the stages are named "s1", "s2", ... and out_features defaults to the last."""
         super().__init__()
         self.stem = stem_class(3, stem_width, norm, activation_class)
 
@@ -283,10 +225,10 @@ class AnyNet(Backbone):
             name = "s{}".format(i + 1)
             self.add_module(name, stage)
             self.stages_and_names.append((stage, name))
-            self._out_feature_strides[name] = current_stride = int(
-                current_stride * np.prod([k.stride for k in stage.children()])
-            )
-            self._out_feature_channels[name] = list(stage.children())[-1].out_channels
+            blocks = list(stage.children())
+            current_stride = int(current_stride * np.prod([k.stride for k in blocks]))
+            self._out_feature_strides[name] = current_stride
+            self._out_feature_channels[name] = blocks[-1].out_channels
             prev_w = w
 
         self.apply(init_weights)
@@ -303,13 +245,6 @@ class AnyNet(Backbone):
         self.freeze(freeze_at)
 
     def forward(self, x):
-        """
-        Args:
-            x: Tensor of shape (N,C,H,W). H, W must be a multiple of ``self.size_divisibility``.
-
-        Returns:
-            dict[str->Tensor]: names and the corresponding features
-        """
         assert x.dim() == 4, f"Model takes an input of shape (N, C, H, W). Got {x.shape} instead!"
         outputs = {}
         x = self.stem(x)
@@ -322,28 +257,10 @@ class AnyNet(Backbone):
         return outputs
 
     def output_shape(self):
-        return {
-            name: ShapeSpec(
-                channels=self._out_feature_channels[name], stride=self._out_feature_strides[name]
-            )
-            for name in self._out_features
-        }
+        return super().output_shape()
 
     def freeze(self, freeze_at=0):
-        """
-        Freeze the first several stages of the model. Commonly used in fine-tuning.
-
-        Layers that produce the same feature map spatial size are defined as one
-        "stage" by :paper:`FPN`.
-
-        Args:
-            freeze_at (int): number of stages to freeze.
-                `1` means freezing the stem. `2` means freezing the stem and
-                one residual stage, etc.
-
-        Returns:
-            nn.Module: this model itself
-        """
+        """Freezes the stem (freeze_at >= 1) and the first freeze_at - 1 stages."""
         if freeze_at >= 1:
             self.stem.freeze()
         for idx, (stage, _) in enumerate(self.stages_and_names, start=2):
@@ -354,7 +271,8 @@ class AnyNet(Backbone):
 
 
 def adjust_block_compatibility(ws, bs, gs):
-    """Adjusts the compatibility of widths, bottlenecks, and groups."""
+    """Rounds the widths so that each stage's bottleneck width is a multiple of its group
+    width, which is capped at the bottleneck width. Returns (ws, bs, gs)."""
     assert len(ws) == len(bs) == len(gs)
     assert all(w > 0 and b > 0 and g > 0 for w, b, g in zip(ws, bs, gs))
     vs = [int(max(1, w * b)) for w, b in zip(ws, bs)]
@@ -367,26 +285,18 @@ def adjust_block_compatibility(ws, bs, gs):
 
 
 def generate_regnet_parameters(w_a, w_0, w_m, d, q=8):
-    """Generates per stage widths and depths from RegNet parameters."""
+    """Per-block widths w_0 + w_a * j are quantized to w_0 * w_m**k, rounded to multiples
+    of q; equal widths form a stage. Returns (stage widths, stage depths, number of stages,
+    largest k + 1, per-block widths, unquantized per-block widths)."""
     assert w_a >= 0 and w_0 > 0 and w_m > 1 and w_0 % q == 0
-    # Generate continuous per-block ws
     ws_cont = np.arange(d) * w_a + w_0
-    # Generate quantized per-block ws
     ks = np.round(np.log(ws_cont / w_0) / np.log(w_m))
-    ws_all = w_0 * np.power(w_m, ks)
-    ws_all = np.round(np.divide(ws_all, q)).astype(int) * q
-    # Generate per stage ws and ds (assumes ws_all are sorted)
+    ws_all = np.round(np.divide(w_0 * np.power(w_m, ks), q)).astype(int) * q
     ws, ds = np.unique(ws_all, return_counts=True)
-    # Compute number of actual stages and total possible stages
-    num_stages, total_stages = len(ws), ks.max() + 1
-    # Convert numpy arrays to lists and return
-    ws, ds, ws_all, ws_cont = (x.tolist() for x in (ws, ds, ws_all, ws_cont))
-    return ws, ds, num_stages, total_stages, ws_all, ws_cont
+    return ws.tolist(), ds.tolist(), len(ws), ks.max() + 1, ws_all.tolist(), ws_cont.tolist()
 
 
 class RegNet(AnyNet):
-    """RegNet model. See :paper:`dds`."""
-
     def __init__(
         self,
         *,
@@ -406,45 +316,25 @@ class RegNet(AnyNet):
         norm="BN",
         out_features=None,
     ):
-        """
-        Build a RegNet from the parameterization described in :paper:`dds` Section 3.3.
-
-        Args:
-            See :class:`AnyNet` for arguments that are not listed here.
-            depth (int): Total number of blocks in the RegNet.
-            w_a (float): Factor by which block width would increase prior to quantizing block widths
-                by stage. See :paper:`dds` Section 3.3.
-            w_0 (int): Initial block width. See :paper:`dds` Section 3.3.
-            w_m (float): Parameter controlling block width quantization.
-                See :paper:`dds` Section 3.3.
-            group_width (int): Number of channels per group in group convolution, if the block uses
-                group convolution.
-            bottleneck_ratio (float): The ratio of the number of bottleneck channels to the number
-                of block input channels (or, equivalently, output channels), if the block uses a
-                bottleneck.
-            stride (int): The stride that each network stage applies to its input.
-        """
+        """depth is the total number of blocks, w_0 the first width, w_a the width slope and
+        w_m the quantization step; stride, bottleneck_ratio and group_width apply to every
+        stage. activation_class defaults to an in-place ReLU."""
         ws, ds = generate_regnet_parameters(w_a, w_0, w_m, depth)[0:2]
-        ss = [stride for _ in ws]
-        bs = [bottleneck_ratio for _ in ws]
-        gs = [group_width for _ in ws]
-        ws, bs, gs = adjust_block_compatibility(ws, bs, gs)
-
-        def default_activation_class():
-            return nn.ReLU(inplace=True)
-
+        ws, bs, gs = adjust_block_compatibility(
+            ws, [bottleneck_ratio] * len(ws), [group_width] * len(ws)
+        )
         super().__init__(
             stem_class=stem_class,
             stem_width=stem_width,
             block_class=block_class,
             depths=ds,
             widths=ws,
-            strides=ss,
+            strides=[stride] * len(ws),
             group_widths=gs,
             bottleneck_ratios=bs,
             se_ratio=se_ratio,
             activation_class=(
-                default_activation_class if activation_class is None else activation_class
+                (lambda: nn.ReLU(inplace=True)) if activation_class is None else activation_class
             ),
             freeze_at=freeze_at,
             norm=norm,

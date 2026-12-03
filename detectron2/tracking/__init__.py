@@ -1,4 +1,3 @@
-# Copyright (c) Facebook, Inc. and its affiliates.
 from .base_tracker import (  # noqa
     BaseTracker,
     build_tracker_head,

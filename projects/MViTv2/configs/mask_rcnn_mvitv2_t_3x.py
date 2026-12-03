@@ -2,15 +2,15 @@ from functools import partial
 import torch.nn as nn
 from fvcore.common.param_scheduler import MultiStepParamScheduler
 
-from detectron2 import model_zoo
-from detectron2.config import LazyCall as L
-from detectron2.solver import WarmupParamScheduler
-from detectron2.modeling import MViT
+from detectron2.config.lazy import LazyCall as L
+from detectron2.model_zoo.model_zoo import get_config
+from detectron2.modeling.backbone.mvit import MViT
+from detectron2.solver.lr_scheduler import WarmupParamScheduler
 
 from .common.coco_loader import dataloader
 
-model = model_zoo.get_config("common/models/mask_rcnn_fpn.py").model
-constants = model_zoo.get_config("common/data/constants.py").constants
+model = get_config("common/models/mask_rcnn_fpn.py").model
+constants = get_config("common/data/constants.py").constants
 model.pixel_mean = constants.imagenet_rgb256_mean
 model.pixel_std = constants.imagenet_rgb256_std
 model.input_format = "RGB"
@@ -26,9 +26,7 @@ model.backbone.bottom_up = L(MViT)(
 )
 model.backbone.in_features = "${.bottom_up.out_features}"
 
-
-# Initialization and trainer settings
-train = model_zoo.get_config("common/train.py").train
+train = get_config("common/train.py").train
 train.amp.enabled = True
 train.ddp.fp16_compression = True
 train.init_checkpoint = "detectron2://ImageNetPretrained/mvitv2/MViTv2_T_in1k.pyth"
@@ -46,7 +44,7 @@ lr_multiplier = L(WarmupParamScheduler)(
     warmup_factor=0.001,
 )
 
-optimizer = model_zoo.get_config("common/optim.py").AdamW
+optimizer = get_config("common/optim.py").AdamW
 optimizer.params.overrides = {
     "pos_embed": {"weight_decay": 0.0},
     "rel_pos_h": {"weight_decay": 0.0},

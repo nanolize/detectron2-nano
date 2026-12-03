@@ -1,6 +1,5 @@
-import detectron2.data.transforms as T
-from detectron2 import model_zoo
-from detectron2.config import LazyCall as L
+from detectron2.config.lazy import LazyCall as L
+from detectron2.data.transforms import augmentation_impl as T
 
 from .coco_loader import dataloader
 

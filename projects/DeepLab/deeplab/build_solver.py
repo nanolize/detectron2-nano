@@ -9,19 +9,15 @@ from .lr_scheduler import WarmupPolyLR
 
 
 def build_lr_scheduler(cfg: CfgNode, optimizer: torch.optim.Optimizer) -> LRScheduler:
-    """
-    Build a LR scheduler from config.
-    """
-    name = cfg.SOLVER.LR_SCHEDULER_NAME
-    if name == "WarmupPolyLR":
-        return WarmupPolyLR(
-            optimizer,
-            cfg.SOLVER.MAX_ITER,
-            warmup_factor=cfg.SOLVER.WARMUP_FACTOR,
-            warmup_iters=cfg.SOLVER.WARMUP_ITERS,
-            warmup_method=cfg.SOLVER.WARMUP_METHOD,
-            power=cfg.SOLVER.POLY_LR_POWER,
-            constant_ending=cfg.SOLVER.POLY_LR_CONSTANT_ENDING,
-        )
-    else:
+    s = cfg.SOLVER
+    if s.LR_SCHEDULER_NAME != "WarmupPolyLR":
         return build_d2_lr_scheduler(cfg, optimizer)
+    return WarmupPolyLR(
+        optimizer,
+        s.MAX_ITER,
+        warmup_factor=s.WARMUP_FACTOR,
+        warmup_iters=s.WARMUP_ITERS,
+        warmup_method=s.WARMUP_METHOD,
+        power=s.POLY_LR_POWER,
+        constant_ending=s.POLY_LR_CONSTANT_ENDING,
+    )

@@ -7,36 +7,27 @@ import torch.nn.functional as F
 from fvcore.nn import sigmoid_focal_loss_star_jit, smooth_l1_loss
 from torch import nn
 
-from detectron2.layers import ShapeSpec, batched_nms, cat, paste_masks_in_image
+from detectron2.layers.mask_ops import paste_masks_in_image
+from detectron2.layers.nms import batched_nms
+from detectron2.layers.shape_spec import ShapeSpec
+from detectron2.layers.wrappers import cat
 from detectron2.modeling.anchor_generator import DefaultAnchorGenerator
-from detectron2.modeling.backbone import build_backbone
+from detectron2.modeling.backbone.build import build_backbone
 from detectron2.modeling.box_regression import Box2BoxTransform
 from detectron2.modeling.meta_arch.build import META_ARCH_REGISTRY
-from detectron2.modeling.meta_arch.retinanet import permute_to_N_HWA_K
-from detectron2.structures import Boxes, ImageList, Instances
+from detectron2.modeling.meta_arch.dense_detector import permute_to_N_HWA_K
+from detectron2.structures.boxes import Boxes
+from detectron2.structures.image_list import ImageList
+from detectron2.structures.instances import Instances
 
 from tensormask.layers import SwapAlign2Nat
 
 __all__ = ["TensorMask"]
 
 
-def permute_all_cls_and_box_to_N_HWA_K_and_concat(pred_logits, pred_anchor_deltas, num_classes=80):
-    """
-    Rearrange the tensor layout from the network output, i.e.:
-    list[Tensor]: #lvl tensors of shape (N, A x K, Hi, Wi)
-    to per-image predictions, i.e.:
-    Tensor: of shape (N x sum(Hi x Wi x A), K)
-    """
-    # for each feature level, permute the outputs to make them be in the
-    # same format as the labels.
-    pred_logits_flattened = [permute_to_N_HWA_K(x, num_classes) for x in pred_logits]
-    pred_anchor_deltas_flattened = [permute_to_N_HWA_K(x, 4) for x in pred_anchor_deltas]
-    # concatenate on the first dimension (representing the feature levels), to
-    # take into account the way the labels were generated (with all feature maps
-    # being concatenated as well)
-    pred_logits = cat(pred_logits_flattened, dim=1).view(-1, num_classes)
-    pred_anchor_deltas = cat(pred_anchor_deltas_flattened, dim=1).view(-1, 4)
-    return pred_logits, pred_anchor_deltas
+def _flatten_predictions(predictions, num_values):
+    """#lvl tensors (N, A x K, Hi, Wi) -> (N, sum(Hi x Wi x A), K), with K = num_values."""
+    return cat([permute_to_N_HWA_K(x, num_values) for x in predictions], dim=1)
 
 
 def _assignment_rule(
@@ -49,28 +40,15 @@ def _assignment_rule(
     uniqueness_on=True,
 ):
     """
-    Given two lists of boxes of N ground truth boxes and M anchor boxes,
-    compute the assignment between the two, following the assignment rules in
-    https://arxiv.org/abs/1903.12174.
-    The box order must be (xmin, ymin, xmax, ymax), so please make sure to convert
-    to BoxMode.XYXY_ABS before calling this function.
+    Assignment rules of https://arxiv.org/abs/1903.12174 for N gt boxes and M
+    anchors (Boxes, XYXY) with the unit lengths (M,). An anchor matches a box
+    that it contains, when its longer side less the unit length u is at most
+    scale_thresh times that of the box (or min_anchor_size) and the centers
+    are at most spatial_thresh * u apart.
 
-    Args:
-        gt_boxes, anchor_boxes (Boxes): two Boxes. Contains N & M boxes/anchors, respectively.
-        unit_lengths (Tensor): Contains the unit lengths of M anchor boxes.
-        min_anchor_size (float): Minimum size of the anchor, in pixels
-        scale_thresh (float): The `scale` threshold: the maximum size of the anchor
-                              should not be greater than scale_thresh x max(h, w) of
-                              the ground truth box.
-        spatial_thresh (float): The `spatial` threshold: the l2 distance between the
-                              center of the anchor and the ground truth box should not
-                              be greater than spatial_thresh x u where u is the unit length.
-
-    Returns:
-        matches (Tensor[int64]): a vector of length M, where matches[i] is a matched
-                ground-truth index in [0, N)
-        match_labels (Tensor[int8]): a vector of length M, where pred_labels[i] indicates
-            whether a prediction is a true or false positive or ignored
+    Returns for each anchor the index of a matched box (int64) and a label
+    (int8): 1 for a match, 0 for none; for several matches 0 if uniqueness_on,
+    else -1 (ignored).
     """
     gt_boxes, anchor_boxes = gt_boxes.tensor, anchor_boxes.tensor
     N = gt_boxes.shape[0]
@@ -81,145 +59,64 @@ def _assignment_rule(
             gt_boxes.new_full((N,), -1, dtype=torch.int8),
         )
 
-    # Containment rule
-    lt = torch.min(gt_boxes[:, None, :2], anchor_boxes[:, :2])  # [N,M,2]
-    rb = torch.max(gt_boxes[:, None, 2:], anchor_boxes[:, 2:])  # [N,M,2]
-    union = cat([lt, rb], dim=2)  # [N,M,4]
+    gt_min, gt_max = gt_boxes[:, None, :2], gt_boxes[:, None, 2:]  # [N,1,2]
+    anchor_min, anchor_max = anchor_boxes[:, :2], anchor_boxes[:, 2:]  # [M,2]
+    contained = torch.all((anchor_min <= gt_min) & (anchor_max >= gt_max), dim=2)  # [N,M]
 
-    dummy_gt_boxes = torch.zeros_like(gt_boxes)
-    anchor = dummy_gt_boxes[:, None, :] + anchor_boxes[:, :]  # [N,M,4]
+    max_anchor_size = (gt_max - gt_min).max(dim=2)[0] * scale_thresh  # [N,1]
+    max_anchor_size = max_anchor_size.clamp(min=min_anchor_size)
+    # anchors are sampled at steps of the unit length, which their size is reduced by
+    anchor_size = (anchor_max - anchor_min).max(dim=1)[0] - unit_lengths  # [M]
+    scale_fits = max_anchor_size - anchor_size >= 0
 
-    contain_matrix = torch.all(union == anchor, dim=2)  # [N,M]
+    center_offset = (gt_max + gt_min) / 2 - (anchor_max + anchor_min) / 2  # [N,M,2]
+    center_offset /= unit_lengths[:, None]
+    centered = torch.sum(center_offset * center_offset, dim=2) <= spatial_thresh * spatial_thresh
 
-    # Centrality rule, scale
-    gt_size_lower = torch.max(gt_boxes[:, 2:] - gt_boxes[:, :2], dim=1)[0]  # [N]
-    gt_size_upper = gt_size_lower * scale_thresh  # [N]
-    # Fall back for small objects
-    gt_size_upper[gt_size_upper < min_anchor_size] = min_anchor_size
-    # Due to sampling of locations, the anchor sizes are deducted with sampling strides
-    anchor_size = (
-        torch.max(anchor_boxes[:, 2:] - anchor_boxes[:, :2], dim=1)[0] - unit_lengths
-    )  # [M]
-
-    size_diff_upper = gt_size_upper[:, None] - anchor_size  # [N,M]
-    scale_matrix = size_diff_upper >= 0  # [N,M]
-
-    # Centrality rule, spatial
-    gt_center = (gt_boxes[:, 2:] + gt_boxes[:, :2]) / 2  # [N,2]
-    anchor_center = (anchor_boxes[:, 2:] + anchor_boxes[:, :2]) / 2  # [M,2]
-    offset_center = gt_center[:, None, :] - anchor_center[:, :]  # [N,M,2]
-    offset_center /= unit_lengths[:, None]  # [N,M,2]
-    spatial_square = spatial_thresh * spatial_thresh
-    spatial_matrix = torch.sum(offset_center * offset_center, dim=2) <= spatial_square
-
-    assign_matrix = (contain_matrix & scale_matrix & spatial_matrix).int()
-
-    # assign_matrix is N (gt) x M (predicted)
-    # Max over gt elements (dim 0) to find best gt candidate for each prediction
+    assign_matrix = (contained & scale_fits & centered).int()
     matched_vals, matches = assign_matrix.max(dim=0)
-    match_labels = matches.new_full(matches.size(), 1, dtype=torch.int8)
-
-    match_labels[matched_vals == 0] = 0
-    match_labels[matched_vals == 1] = 1
-
-    # find all the elements that match to ground truths multiple times
-    not_unique_idxs = assign_matrix.sum(dim=0) > 1
-    if uniqueness_on:
-        match_labels[not_unique_idxs] = 0
-    else:
-        match_labels[not_unique_idxs] = -1
-
+    match_labels = matched_vals.to(torch.int8)
+    match_labels[assign_matrix.sum(dim=0) > 1] = 0 if uniqueness_on else -1
     return matches, match_labels
 
 
-# TODO make the paste_mask function in d2 core support mask list
 def _paste_mask_lists_in_image(masks, boxes, image_shape, threshold=0.5):
-    """
-    Paste a list of masks that are of various resolutions (e.g., 28 x 28) into an image.
-    The location, height, and width for pasting each mask is determined by their
-    corresponding bounding boxes in boxes.
-
-    Args:
-        masks (list(Tensor)): A list of Tensor of shape (1, Hmask_i, Wmask_i).
-                            Values are in [0, 1]. The list length, Bimg, is the
-                            number of detected object instances in the image.
-        boxes (Boxes): A Boxes of length Bimg. boxes.tensor[i] and masks[i] correspond
-                            to the same object instance.
-        image_shape (tuple): height, width
-        threshold (float): A threshold in [0, 1] for converting the (soft) masks to
-            binary masks.
-
-    Returns:
-        img_masks (Tensor): A tensor of shape (Bimg, Himage, Wimage), where Bimg is the
-        number of detected object instances and Himage, Wimage are the image width
-        and height. img_masks[i] is a binary mask for object instance i.
-    """
+    """masks: list of soft masks (1, Mi, Mi). Returns binary masks (#masks, Himage, Wimage)."""
     if len(masks) == 0:
         return torch.empty((0, 1) + image_shape, dtype=torch.uint8)
 
-    # Loop over masks groups. Each group has the same mask prediction size.
-    img_masks = []
-    ind_masks = []
+    # masks of the same size are pasted together
     mask_sizes = torch.tensor([m.shape[-1] for m in masks])
-    unique_sizes = torch.unique(mask_sizes)
-    for msize in unique_sizes.tolist():
-        cur_ind = torch.where(mask_sizes == msize)[0]
-        ind_masks.append(cur_ind)
-
-        cur_masks = cat([masks[i] for i in cur_ind])
-        cur_boxes = boxes[cur_ind]
-        img_masks.append(paste_masks_in_image(cur_masks, cur_boxes, image_shape, threshold))
-
+    groups = [torch.where(mask_sizes == size)[0] for size in torch.unique(mask_sizes).tolist()]
+    img_masks = [
+        paste_masks_in_image(cat([masks[i] for i in group]), boxes[group], image_shape, threshold)
+        for group in groups
+    ]
     img_masks = cat(img_masks)
-    ind_masks = cat(ind_masks)
-
     img_masks_out = torch.empty_like(img_masks)
-    img_masks_out[ind_masks, :, :] = img_masks
-
+    img_masks_out[cat(groups), :, :] = img_masks
     return img_masks_out
 
 
 def _postprocess(results, result_mask_info, output_height, output_width, mask_threshold=0.5):
     """
-    Post-process the output boxes for TensorMask.
-    The input images are often resized when entering an object detector.
-    As a result, we often need the outputs of the detector in a different
-    resolution from its inputs.
-
-    This function will postprocess the raw outputs of TensorMask
-    to produce outputs according to the desired output resolution.
-
-    Args:
-        results (Instances): the raw outputs from the detector.
-            `results.image_size` contains the input image resolution the detector sees.
-            This object might be modified in-place. Note that it does not contain the field
-            `pred_masks`, which is provided by another input `result_masks`.
-        result_mask_info (list[Tensor], Boxes): a pair of two items for mask related results.
-                The first item is a list of #detection tensors, each is the predicted masks.
-                The second item is the anchors corresponding to the predicted masks.
-        output_height, output_width: the desired output resolution.
-
-    Returns:
-        Instances: the postprocessed output from the model, based on the output resolution
+    Takes what `TensorMask.inference_single_image` returns and the output
+    resolution; scales the boxes and the mask anchors in place.
     """
-    scale_x, scale_y = (output_width / results.image_size[1], output_height / results.image_size[0])
+    input_height, input_width = results.image_size
+    scale = output_width / input_width, output_height / input_height
     results = Instances((output_height, output_width), **results.get_fields())
+    results.pred_boxes.scale(*scale)
+    results.pred_boxes.clip(results.image_size)
+    nonempty = results.pred_boxes.nonempty()
+    results = results[nonempty]
 
-    output_boxes = results.pred_boxes
-    output_boxes.tensor[:, 0::2] *= scale_x
-    output_boxes.tensor[:, 1::2] *= scale_y
-    output_boxes.clip(results.image_size)
-
-    inds_nonempty = output_boxes.nonempty()
-    results = results[inds_nonempty]
-    result_masks, result_anchors = result_mask_info
-    if result_masks:
-        result_anchors.tensor[:, 0::2] *= scale_x
-        result_anchors.tensor[:, 1::2] *= scale_y
-        result_masks = [x for (i, x) in zip(inds_nonempty.tolist(), result_masks) if i]
+    masks, anchors = result_mask_info
+    if masks:
+        anchors.scale(*scale)
         results.pred_masks = _paste_mask_lists_in_image(
-            result_masks,
-            result_anchors[inds_nonempty],
+            [mask for mask, keep in zip(masks, nonempty.tolist()) if keep],
+            anchors[nonempty],
             results.image_size,
             threshold=mask_threshold,
         )
@@ -227,19 +124,18 @@ def _postprocess(results, result_mask_info, output_height, output_width, mask_th
 
 
 class TensorMaskAnchorGenerator(DefaultAnchorGenerator):
-    """
-    For a set of image sizes and feature maps, computes a set of anchors for TensorMask.
-    It also computes the unit lengths and indexes for each anchor box.
-    """
-
     def grid_anchors_with_unit_lengths_and_indexes(self, grid_sizes):
+        """
+        Returns per feature level, for its Hi x Wi x A anchors: the anchors
+        (-1, 4), their unit lengths (the stride) and their indexes (level, 0
+        for the image, h, w, anchor).
+        """
         anchors = []
         unit_lengths = []
         indexes = []
-        for lvl, (size, stride, base_anchors) in enumerate(
+        for lvl, ((grid_height, grid_width), stride, base_anchors) in enumerate(
             zip(grid_sizes, self.strides, self.cell_anchors)
         ):
-            grid_height, grid_width = size
             device = base_anchors.device
             shifts_x = torch.arange(
                 0, grid_width * stride, step=stride, dtype=torch.float32, device=device
@@ -247,107 +143,75 @@ class TensorMaskAnchorGenerator(DefaultAnchorGenerator):
             shifts_y = torch.arange(
                 0, grid_height * stride, step=stride, dtype=torch.float32, device=device
             )
+            # both meshgrid calls omit `indexing` on purpose: torch's warning about it is observed output
             shift_y, shift_x = torch.meshgrid(shifts_y, shifts_x)
             shifts = torch.stack((shift_x, shift_y, shift_x, shift_y), dim=2)
-            # Stack anchors in shapes of (HWA, 4)
-            cur_anchor = (shifts[:, :, None, :] + base_anchors.view(1, 1, -1, 4)).view(-1, 4)
-            anchors.append(cur_anchor)
+            cur_anchors = (shifts[:, :, None, :] + base_anchors.view(1, 1, -1, 4)).view(-1, 4)
+            anchors.append(cur_anchors)
             unit_lengths.append(
-                torch.full((cur_anchor.shape[0],), stride, dtype=torch.float32, device=device)
+                torch.full((cur_anchors.shape[0],), stride, dtype=torch.float32, device=device)
             )
-            # create mask indexes using mesh grid
-            shifts_l = torch.full((1,), lvl, dtype=torch.int64, device=device)
-            shifts_i = torch.zeros((1,), dtype=torch.int64, device=device)
-            shifts_h = torch.arange(0, grid_height, dtype=torch.int64, device=device)
-            shifts_w = torch.arange(0, grid_width, dtype=torch.int64, device=device)
-            shifts_a = torch.arange(0, base_anchors.shape[0], dtype=torch.int64, device=device)
-            grids = torch.meshgrid(shifts_l, shifts_i, shifts_h, shifts_w, shifts_a)
-
-            indexes.append(torch.stack(grids, dim=5).view(-1, 5))
-
+            ranges = [
+                torch.arange(start, end, dtype=torch.int64, device=device)
+                for start, end in (
+                    (lvl, lvl + 1),
+                    (0, 1),
+                    (0, grid_height),
+                    (0, grid_width),
+                    (0, base_anchors.shape[0]),
+                )
+            ]
+            indexes.append(torch.stack(torch.meshgrid(*ranges), dim=5).view(-1, 5))
         return anchors, unit_lengths, indexes
 
     def forward(self, features):
-        """
-        Returns:
-            list[list[Boxes]]: a list of #image elements. Each is a list of #feature level Boxes.
-                The Boxes contains anchors of this image on the specific feature level.
-            list[list[Tensor]]: a list of #image elements. Each is a list of #feature level tensors.
-                The tensor contains strides, or unit lengths for the anchors.
-            list[list[Tensor]]: a list of #image elements. Each is a list of #feature level tensors.
-                The Tensor contains indexes for the anchors, with the last dimension meaning
-                (L, N, H, W, A), where L is level, I is image (not set yet), H is height,
-                W is width, and A is anchor.
-        """
+        """Returns anchors (Boxes), unit lengths and indexes as [image][level] lists."""
         num_images = len(features[0])
         grid_sizes = [feature_map.shape[-2:] for feature_map in features]
-        anchors_list, lengths_list, indexes_list = self.grid_anchors_with_unit_lengths_and_indexes(
-            grid_sizes
+        anchors, unit_lengths, indexes = self.grid_anchors_with_unit_lengths_and_indexes(grid_sizes)
+        anchors = [Boxes(x) for x in anchors]
+        return tuple(
+            [copy.deepcopy(per_image) for _ in range(num_images)]
+            for per_image in (anchors, unit_lengths, indexes)
         )
-
-        # Convert anchors from Tensor to Boxes
-        anchors_per_im = [Boxes(x) for x in anchors_list]
-
-        # TODO it can be simplified to not return duplicated information for
-        # each image, just like detectron2's own AnchorGenerator
-        anchors = [copy.deepcopy(anchors_per_im) for _ in range(num_images)]
-        unit_lengths = [copy.deepcopy(lengths_list) for _ in range(num_images)]
-        indexes = [copy.deepcopy(indexes_list) for _ in range(num_images)]
-
-        return anchors, unit_lengths, indexes
 
 
 @META_ARCH_REGISTRY.register()
 class TensorMask(nn.Module):
-    """
-    TensorMask model. Creates FPN backbone, anchors and a head for classification
-    and box regression. Calculates and applies proper losses to class, box, and
-    masks.
-    """
-
     def __init__(self, cfg):
         super().__init__()
+        tm_cfg = cfg.MODEL.TENSOR_MASK
+        self.num_classes = tm_cfg.NUM_CLASSES
+        self.in_features = tm_cfg.IN_FEATURES
+        self.anchor_sizes = cfg.MODEL.ANCHOR_GENERATOR.SIZES
+        self.num_levels = len(cfg.MODEL.ANCHOR_GENERATOR.SIZES)
+        self.focal_loss_alpha = tm_cfg.FOCAL_LOSS_ALPHA
+        self.focal_loss_gamma = tm_cfg.FOCAL_LOSS_GAMMA
+        self.score_threshold = tm_cfg.SCORE_THRESH_TEST
+        self.topk_candidates = tm_cfg.TOPK_CANDIDATES_TEST
+        self.nms_threshold = tm_cfg.NMS_THRESH_TEST
+        self.detections_im = cfg.TEST.DETECTIONS_PER_IMAGE
+        self.mask_on = cfg.MODEL.MASK_ON
+        self.mask_loss_weight = tm_cfg.MASK_LOSS_WEIGHT
+        self.mask_pos_weight = torch.tensor(tm_cfg.POSITIVE_WEIGHT, dtype=torch.float32)
+        self.bipyramid_on = tm_cfg.BIPYRAMID_ON
 
-        # fmt: off
-        self.num_classes              = cfg.MODEL.TENSOR_MASK.NUM_CLASSES
-        self.in_features              = cfg.MODEL.TENSOR_MASK.IN_FEATURES
-        self.anchor_sizes             = cfg.MODEL.ANCHOR_GENERATOR.SIZES
-        self.num_levels               = len(cfg.MODEL.ANCHOR_GENERATOR.SIZES)
-        # Loss parameters:
-        self.focal_loss_alpha         = cfg.MODEL.TENSOR_MASK.FOCAL_LOSS_ALPHA
-        self.focal_loss_gamma         = cfg.MODEL.TENSOR_MASK.FOCAL_LOSS_GAMMA
-        # Inference parameters:
-        self.score_threshold          = cfg.MODEL.TENSOR_MASK.SCORE_THRESH_TEST
-        self.topk_candidates          = cfg.MODEL.TENSOR_MASK.TOPK_CANDIDATES_TEST
-        self.nms_threshold            = cfg.MODEL.TENSOR_MASK.NMS_THRESH_TEST
-        self.detections_im            = cfg.TEST.DETECTIONS_PER_IMAGE
-        # Mask parameters:
-        self.mask_on                  = cfg.MODEL.MASK_ON
-        self.mask_loss_weight         = cfg.MODEL.TENSOR_MASK.MASK_LOSS_WEIGHT
-        self.mask_pos_weight          = torch.tensor(cfg.MODEL.TENSOR_MASK.POSITIVE_WEIGHT,
-                                                     dtype=torch.float32)
-        self.bipyramid_on             = cfg.MODEL.TENSOR_MASK.BIPYRAMID_ON
-        # fmt: on
-
-        # build the backbone
         self.backbone = build_backbone(cfg)
 
         backbone_shape = self.backbone.output_shape()
         feature_shapes = [backbone_shape[f] for f in self.in_features]
-        feature_strides = [x.stride for x in feature_shapes]
-        # build anchors
+        min_stride = feature_shapes[0].stride
         self.anchor_generator = TensorMaskAnchorGenerator(cfg, feature_shapes)
         self.num_anchors = self.anchor_generator.num_cell_anchors[0]
         anchors_min_level = cfg.MODEL.ANCHOR_GENERATOR.SIZES[0]
-        self.mask_sizes = [size // feature_strides[0] for size in anchors_min_level]
-        self.min_anchor_size = min(anchors_min_level) - feature_strides[0]
+        # side of the masks of each anchor at the first level, in cells
+        self.mask_sizes = [size // min_stride for size in anchors_min_level]
+        self.min_anchor_size = min(anchors_min_level) - min_stride
 
-        # head of the TensorMask
         self.head = TensorMaskHead(
             cfg, self.num_levels, self.num_anchors, self.mask_sizes, feature_shapes
         )
-        # box transform
-        self.box2box_transform = Box2BoxTransform(weights=cfg.MODEL.TENSOR_MASK.BBOX_REG_WEIGHTS)
+        self.box2box_transform = Box2BoxTransform(weights=tm_cfg.BBOX_REG_WEIGHTS)
         self.register_buffer("pixel_mean", torch.tensor(cfg.MODEL.PIXEL_MEAN).view(-1, 1, 1), False)
         self.register_buffer("pixel_std", torch.tensor(cfg.MODEL.PIXEL_STD).view(-1, 1, 1), False)
 
@@ -355,20 +219,13 @@ class TensorMask(nn.Module):
     def device(self):
         return self.pixel_mean.device
 
+    def _mask_size(self, lvl, anc):
+        return self.mask_sizes[anc] * (2**lvl if self.bipyramid_on else 1)
+
     def forward(self, batched_inputs):
         """
-        Args:
-            batched_inputs: a list, batched outputs of :class:`DetectionTransform` .
-                Each item in the list contains the inputs for one image.
-            For now, each item in the list is a dict that contains:
-                image: Tensor, image in (C, H, W) format.
-                instances: Instances
-                Other information that's included in the original dicts, such as:
-                    "height", "width" (int): the output resolution of the model, used in inference.
-                        See :meth:`postprocess` for details.
-         Returns:
-            losses (dict[str: Tensor]): mapping from a named loss to a tensor
-                storing the loss. Used during training only.
+        batched_inputs: dicts with "image" (C, H, W), "instances" in training
+        and optionally the output resolution "height" and "width".
         """
         images = self.preprocess_image(batched_inputs)
         if "instances" in batched_inputs[0]:
@@ -378,40 +235,23 @@ class TensorMask(nn.Module):
 
         features = self.backbone(images.tensor)
         features = [features[f] for f in self.in_features]
-        # apply the TensorMask head
         pred_logits, pred_deltas, pred_masks = self.head(features)
-        # generate anchors based on features, is it image specific?
         anchors, unit_lengths, indexes = self.anchor_generator(features)
 
         if self.training:
-            # get ground truths for class labels and box targets, it will label each anchor
-            gt_class_info, gt_delta_info, gt_mask_info, num_fg = self.get_ground_truth(
-                anchors, unit_lengths, indexes, gt_instances
-            )
-            # compute the loss
-            return self.losses(
-                gt_class_info,
-                gt_delta_info,
-                gt_mask_info,
-                num_fg,
-                pred_logits,
-                pred_deltas,
-                pred_masks,
-            )
-        else:
-            # do inference to get the output
-            results = self.inference(pred_logits, pred_deltas, pred_masks, anchors, indexes, images)
-            processed_results = []
-            for results_im, input_im, image_size in zip(
-                results, batched_inputs, images.image_sizes
-            ):
-                height = input_im.get("height", image_size[0])
-                width = input_im.get("width", image_size[1])
-                # this is to do post-processing with the image size
-                result_box, result_mask = results_im
-                r = _postprocess(result_box, result_mask, height, width)
-                processed_results.append({"instances": r})
-            return processed_results
+            gt_info = self.get_ground_truth(anchors, unit_lengths, indexes, gt_instances)
+            return self.losses(*gt_info, pred_logits, pred_deltas, pred_masks)
+
+        results = self.inference(pred_logits, pred_deltas, pred_masks, anchors, indexes, images)
+        processed_results = []
+        for (result_box, result_mask), input_im, image_size in zip(
+            results, batched_inputs, images.image_sizes
+        ):
+            height = input_im.get("height", image_size[0])
+            width = input_im.get("width", image_size[1])
+            r = _postprocess(result_box, result_mask, height, width)
+            processed_results.append({"instances": r})
+        return processed_results
 
     def losses(
         self,
@@ -423,27 +263,14 @@ class TensorMask(nn.Module):
         pred_deltas,
         pred_masks,
     ):
-        """
-        Args:
-            For `gt_class_info`, `gt_delta_info`, `gt_mask_info` and `num_fg` parameters, see
-                :meth:`TensorMask.get_ground_truth`.
-            For `pred_logits`, `pred_deltas` and `pred_masks`, see
-                :meth:`TensorMaskHead.forward`.
-
-        Returns:
-            losses (dict[str: Tensor]): mapping from a named loss to a scalar tensor
-                storing the loss. Used during training only. The potential dict keys are:
-                "loss_cls", "loss_box_reg" and "loss_mask".
-        """
+        """Takes the output of `get_ground_truth` and of the head."""
         gt_classes_target, gt_valid_inds = gt_class_info
         gt_deltas, gt_fg_inds = gt_delta_info
         gt_masks, gt_mask_inds = gt_mask_info
         loss_normalizer = torch.tensor(max(1, num_fg), dtype=torch.float32, device=self.device)
 
-        # classification and regression
-        pred_logits, pred_deltas = permute_all_cls_and_box_to_N_HWA_K_and_concat(
-            pred_logits, pred_deltas, self.num_classes
-        )
+        pred_logits = _flatten_predictions(pred_logits, self.num_classes).view(-1, self.num_classes)
+        pred_deltas = _flatten_predictions(pred_deltas, 4).view(-1, 4)
         loss_cls = (
             sigmoid_focal_loss_star_jit(
                 pred_logits[gt_valid_inds],
@@ -464,153 +291,97 @@ class TensorMask(nn.Module):
             )
         losses = {"loss_cls": loss_cls, "loss_box_reg": loss_box_reg}
 
-        # mask prediction
         if self.mask_on:
             loss_mask = 0
             for lvl in range(self.num_levels):
-                cur_level_factor = 2**lvl if self.bipyramid_on else 1
                 for anc in range(self.num_anchors):
-                    cur_gt_mask_inds = gt_mask_inds[lvl][anc]
-                    if cur_gt_mask_inds is None:
+                    inds = gt_mask_inds[lvl][anc]
+                    if inds is None:
                         loss_mask += pred_masks[lvl][anc][0, 0, 0, 0] * 0
-                    else:
-                        cur_mask_size = self.mask_sizes[anc] * cur_level_factor
-                        # TODO maybe there are numerical issues when mask sizes are large
-                        cur_size_divider = torch.tensor(
-                            self.mask_loss_weight / (cur_mask_size**2),
-                            dtype=torch.float32,
-                            device=self.device,
-                        )
-
-                        cur_pred_masks = pred_masks[lvl][anc][
-                            cur_gt_mask_inds[:, 0],  # N
-                            :,  # V x U
-                            cur_gt_mask_inds[:, 1],  # H
-                            cur_gt_mask_inds[:, 2],  # W
-                        ]
-
-                        loss_mask += F.binary_cross_entropy_with_logits(
-                            cur_pred_masks.view(-1, cur_mask_size, cur_mask_size),  # V, U
-                            gt_masks[lvl][anc].to(dtype=torch.float32),
-                            reduction="sum",
-                            weight=cur_size_divider,
-                            pos_weight=self.mask_pos_weight,
-                        )
+                        continue
+                    mask_size = self._mask_size(lvl, anc)
+                    # masks of every size weigh the same
+                    pixel_weight = torch.tensor(
+                        self.mask_loss_weight / (mask_size**2),
+                        dtype=torch.float32,
+                        device=self.device,
+                    )
+                    # (#masks, V x U) at the locations (N, H, W) of the gt masks
+                    cur_pred_masks = pred_masks[lvl][anc][inds[:, 0], :, inds[:, 1], inds[:, 2]]
+                    loss_mask += F.binary_cross_entropy_with_logits(
+                        cur_pred_masks.view(-1, mask_size, mask_size),
+                        gt_masks[lvl][anc].to(dtype=torch.float32),
+                        reduction="sum",
+                        weight=pixel_weight,
+                        pos_weight=self.mask_pos_weight,
+                    )
             losses["loss_mask"] = loss_mask / loss_normalizer
         return losses
 
     @torch.no_grad()
     def get_ground_truth(self, anchors, unit_lengths, indexes, targets):
         """
-        Args:
-            anchors (list[list[Boxes]]): a list of N=#image elements. Each is a
-                list of #feature level Boxes. The Boxes contains anchors of
-                this image on the specific feature level.
-            unit_lengths (list[list[Tensor]]): a list of N=#image elements. Each is a
-                list of #feature level Tensor. The tensor contains unit lengths for anchors of
-                this image on the specific feature level.
-            indexes (list[list[Tensor]]): a list of N=#image elements. Each is a
-                list of #feature level Tensor. The tensor contains the 5D index of
-                each anchor, the second dimension means (L, N, H, W, A), where L
-                is level, I is image, H is height, W is width, and A is anchor.
-            targets (list[Instances]): a list of N `Instances`s. The i-th
-                `Instances` contains the ground-truth per-instance annotations
-                for the i-th input image.  Specify `targets` during training only.
-
-        Returns:
-            gt_class_info (Tensor, Tensor): A pair of two tensors for classification.
-                The first one is an integer tensor of shape (R, #classes) storing ground-truth
-                labels for each anchor. R is the total number of anchors in the batch.
-                The second one is an integer tensor of shape (R,), to indicate which
-                anchors are valid for loss computation, which anchors are not.
-            gt_delta_info (Tensor, Tensor): A pair of two tensors for boxes.
-                The first one, of shape (F, 4). F=#foreground anchors.
-                The last dimension represents ground-truth box2box transform
-                targets (dx, dy, dw, dh) that map each anchor to its matched ground-truth box.
-                Only foreground anchors have values in this tensor. Could be `None` if F=0.
-                The second one, of shape (R,), is an integer tensor indicating which anchors
-                are foreground ones used for box regression. Could be `None` if F=0.
-            gt_mask_info (list[list[Tensor]], list[list[Tensor]]): A pair of two lists for masks.
-                The first one is a list of P=#feature level elements. Each is a
-                list of A=#anchor tensors. Each tensor contains the ground truth
-                masks of the same size and for the same feature level. Could be `None`.
-                The second one is a list of P=#feature level elements. Each is a
-                list of A=#anchor tensors. Each tensor contains the location of the ground truth
-                masks of the same size and for the same feature level. The second dimension means
-                (N, H, W), where N is image, H is height, and W is width. Could be `None`.
-            num_fg (int): F=#foreground anchors, used later for loss normalization.
+        Takes the output of the anchor generator and the gt Instances of each
+        image. With R anchors in the batch, F of them foreground, returns:
+            gt_class_info: one-hot labels (R, #classes), bool (R,) of the
+                anchors that are not ignored
+            gt_delta_info: box deltas (F, 4) or None, bool (R,) of the
+                foreground anchors
+            gt_mask_info: as [level][anchor] lists, the gt masks (#masks, M, M)
+                and their locations (#masks, 3) as (image, h, w); None if empty
+            num_fg: F
         """
         gt_classes = []
         gt_deltas = []
         gt_masks = [[[] for _ in range(self.num_anchors)] for _ in range(self.num_levels)]
         gt_mask_inds = [[[] for _ in range(self.num_anchors)] for _ in range(self.num_levels)]
 
-        anchors = [Boxes.cat(anchors_i) for anchors_i in anchors]
-        unit_lengths = [cat(unit_lengths_i) for unit_lengths_i in unit_lengths]
-        indexes = [cat(indexes_i) for indexes_i in indexes]
-
         num_fg = 0
         for i, (anchors_im, unit_lengths_im, indexes_im, targets_im) in enumerate(
             zip(anchors, unit_lengths, indexes, targets)
         ):
-            # Initialize all
+            anchors_im = Boxes.cat(anchors_im)
+            unit_lengths_im = cat(unit_lengths_im)
+            indexes_im = cat(indexes_im)
+            # background until matched; -1 for ignored anchors
             gt_classes_i = torch.full_like(
                 unit_lengths_im, self.num_classes, dtype=torch.int64, device=self.device
             )
-            # Ground truth classes
-            has_gt = len(targets_im) > 0
-            if has_gt:
-                # Compute the pairwise matrix
-                gt_matched_inds, anchor_labels = _assignment_rule(
-                    targets_im.gt_boxes, anchors_im, unit_lengths_im, self.min_anchor_size
-                )
-                # Find the foreground instances
-                fg_inds = anchor_labels == 1
-                fg_anchors = anchors_im[fg_inds]
-                num_fg += len(fg_anchors)
-                # Find the ground truths for foreground instances
-                gt_fg_matched_inds = gt_matched_inds[fg_inds]
-                # Assign labels for foreground instances
-                gt_classes_i[fg_inds] = targets_im.gt_classes[gt_fg_matched_inds]
-                # Anchors with label -1 are ignored, others are left as negative
-                gt_classes_i[anchor_labels == -1] = -1
-
-                # Boxes
-                # Ground truth box regression, only for foregrounds
-                matched_gt_boxes = targets_im[gt_fg_matched_inds].gt_boxes
-                # Compute box regression offsets for foregrounds only
-                gt_deltas_i = self.box2box_transform.get_deltas(
-                    fg_anchors.tensor, matched_gt_boxes.tensor
-                )
-                gt_deltas.append(gt_deltas_i)
-
-                # Masks
-                if self.mask_on:
-                    # Compute masks for each level and each anchor
-                    matched_indexes = indexes_im[fg_inds, :]
-                    for lvl in range(self.num_levels):
-                        ids_lvl = matched_indexes[:, 0] == lvl
-                        if torch.any(ids_lvl):
-                            cur_level_factor = 2**lvl if self.bipyramid_on else 1
-                            for anc in range(self.num_anchors):
-                                ids_lvl_anchor = ids_lvl & (matched_indexes[:, 4] == anc)
-                                if torch.any(ids_lvl_anchor):
-                                    gt_masks[lvl][anc].append(
-                                        targets_im[
-                                            gt_fg_matched_inds[ids_lvl_anchor]
-                                        ].gt_masks.crop_and_resize(
-                                            fg_anchors[ids_lvl_anchor].tensor,
-                                            self.mask_sizes[anc] * cur_level_factor,
-                                        )
-                                    )
-                                    # Select (N, H, W) dimensions
-                                    gt_mask_inds_lvl_anc = matched_indexes[ids_lvl_anchor, 1:4]
-                                    # Set the image index to the current image
-                                    gt_mask_inds_lvl_anc[:, 0] = i
-                                    gt_mask_inds[lvl][anc].append(gt_mask_inds_lvl_anc)
             gt_classes.append(gt_classes_i)
+            if len(targets_im) == 0:
+                continue
+            gt_matched_inds, anchor_labels = _assignment_rule(
+                targets_im.gt_boxes, anchors_im, unit_lengths_im, self.min_anchor_size
+            )
+            fg_inds = anchor_labels == 1
+            fg_anchors = anchors_im[fg_inds]
+            num_fg += len(fg_anchors)
+            gt_fg_matched_inds = gt_matched_inds[fg_inds]
+            gt_classes_i[fg_inds] = targets_im.gt_classes[gt_fg_matched_inds]
+            gt_classes_i[anchor_labels == -1] = -1
 
-        # Classes and boxes
+            matched_gt_boxes = targets_im[gt_fg_matched_inds].gt_boxes
+            gt_deltas.append(
+                self.box2box_transform.get_deltas(fg_anchors.tensor, matched_gt_boxes.tensor)
+            )
+
+            if not self.mask_on:
+                continue
+            matched_indexes = indexes_im[fg_inds, :]
+            for lvl in range(self.num_levels):
+                for anc in range(self.num_anchors):
+                    selected = (matched_indexes[:, 0] == lvl) & (matched_indexes[:, 4] == anc)
+                    if not torch.any(selected):
+                        continue
+                    gt_masks[lvl][anc].append(
+                        targets_im[gt_fg_matched_inds[selected]].gt_masks.crop_and_resize(
+                            fg_anchors[selected].tensor, self._mask_size(lvl, anc)
+                        )
+                    )
+                    mask_inds = matched_indexes[selected, 1:4]
+                    mask_inds[:, 0] = i
+                    gt_mask_inds[lvl][anc].append(mask_inds)
+
         gt_classes = cat(gt_classes)
         gt_valid_inds = gt_classes >= 0
         gt_fg_inds = gt_valid_inds & (gt_classes < self.num_classes)
@@ -620,7 +391,6 @@ class TensorMask(nn.Module):
         gt_classes_target[gt_fg_inds, gt_classes[gt_fg_inds]] = 1
         gt_deltas = cat(gt_deltas) if gt_deltas else None
 
-        # Masks
         gt_masks = [[cat(mla) if mla else None for mla in ml] for ml in gt_masks]
         gt_mask_inds = [[cat(ila) if ila else None for ila in il] for il in gt_mask_inds]
         return (
@@ -631,92 +401,59 @@ class TensorMask(nn.Module):
         )
 
     def inference(self, pred_logits, pred_deltas, pred_masks, anchors, indexes, images):
-        """
-        Arguments:
-            pred_logits, pred_deltas, pred_masks: Same as the output of:
-                meth:`TensorMaskHead.forward`
-            anchors, indexes: Same as the input of meth:`TensorMask.get_ground_truth`
-            images (ImageList): the input images
-
-        Returns:
-            results (List[Instances]): a list of #images elements.
-        """
+        """Returns, for each image of the ImageList, what `inference_single_image` returns."""
         assert len(anchors) == len(images)
+        pred_logits = _flatten_predictions(pred_logits, self.num_classes)
+        pred_deltas = _flatten_predictions(pred_deltas, 4)
+
         results = []
-
-        pred_logits = [permute_to_N_HWA_K(x, self.num_classes) for x in pred_logits]
-        pred_deltas = [permute_to_N_HWA_K(x, 4) for x in pred_deltas]
-
-        pred_logits = cat(pred_logits, dim=1)
-        pred_deltas = cat(pred_deltas, dim=1)
-
         for img_idx, (anchors_im, indexes_im) in enumerate(zip(anchors, indexes)):
-            # Get the size of the current image
-            image_size = images.image_sizes[img_idx]
-
-            logits_im = pred_logits[img_idx]
-            deltas_im = pred_deltas[img_idx]
-
             if self.mask_on:
                 masks_im = [[mla[img_idx] for mla in ml] for ml in pred_masks]
             else:
                 masks_im = [None] * self.num_levels
-            results_im = self.inference_single_image(
-                logits_im,
-                deltas_im,
-                masks_im,
-                Boxes.cat(anchors_im),
-                cat(indexes_im),
-                tuple(image_size),
+            results.append(
+                self.inference_single_image(
+                    pred_logits[img_idx],
+                    pred_deltas[img_idx],
+                    masks_im,
+                    Boxes.cat(anchors_im),
+                    cat(indexes_im),
+                    tuple(images.image_sizes[img_idx]),
+                )
             )
-            results.append(results_im)
         return results
 
     def inference_single_image(
         self, pred_logits, pred_deltas, pred_masks, anchors, indexes, image_size
     ):
         """
-        Single-image inference. Return bounding-box detection results by thresholding
-        on scores and applying non-maximum suppression (NMS).
-
-        Arguments:
-            pred_logits (list[Tensor]): list of #feature levels. Each entry contains
-                tensor of size (AxHxW, K)
-            pred_deltas (list[Tensor]): Same shape as 'pred_logits' except that K becomes 4.
-            pred_masks (list[list[Tensor]]): List of #feature levels, each is a list of #anchors.
-                Each entry contains tensor of size (M_i*M_i, H, W). `None` if mask_on=False.
-            anchors (list[Boxes]): list of #feature levels. Each entry contains
-                a Boxes object, which contains all the anchors for that
-                image in that feature level.
-            image_size (tuple(H, W)): a tuple of the image height and width.
+        Args:
+            pred_logits: (R, K) for the R anchors of the image; turned into
+                probabilities in place
+            pred_deltas: (R, 4)
+            pred_masks: [level][anchor] lists of (M x M, Hi, Wi)
+            anchors (Boxes), indexes: the R anchors and their indexes (R, 5)
 
         Returns:
-            Same as `inference`, but for only one image.
+            Instances with pred_boxes, scores and pred_classes, and the pair
+            of the soft masks (1, M, M) of the detections and their anchors
+            (Boxes); ([], None) without masks.
         """
         pred_logits = pred_logits.flatten().sigmoid_()
-        # We get top locations across all levels to accelerate the inference speed,
-        # which does not seem to affect the accuracy.
-        # First select values above the threshold
         logits_top_idxs = torch.where(pred_logits > self.score_threshold)[0]
-        # Then get the top values
         num_topk = min(self.topk_candidates, logits_top_idxs.shape[0])
         pred_prob, topk_idxs = pred_logits[logits_top_idxs].sort(descending=True)
-        # Keep top k scoring values
         pred_prob = pred_prob[:num_topk]
-        # Keep top k values
         top_idxs = logits_top_idxs[topk_idxs[:num_topk]]
 
-        # class index
         cls_idxs = top_idxs % self.num_classes
-        # HWA index
+        # now the index of the anchor
         top_idxs //= self.num_classes
-        # predict boxes
         pred_boxes = self.box2box_transform.apply_deltas(
             pred_deltas[top_idxs], anchors[top_idxs].tensor
         )
-        # apply nms
         keep = batched_nms(pred_boxes, pred_prob, cls_idxs, self.nms_threshold)
-        # pick the top ones
         keep = keep[: self.detections_im]
 
         results = Instances(image_size)
@@ -724,190 +461,111 @@ class TensorMask(nn.Module):
         results.scores = pred_prob[keep]
         results.pred_classes = cls_idxs[keep]
 
-        # deal with masks
         result_masks, result_anchors = [], None
         if self.mask_on:
-            # index and anchors, useful for masks
-            top_indexes = indexes[top_idxs]
-            top_anchors = anchors[top_idxs]
-            result_indexes = top_indexes[keep]
-            result_anchors = top_anchors[keep]
-            # Get masks and do sigmoid
-            for lvl, _, h, w, anc in result_indexes.tolist():
-                cur_size = self.mask_sizes[anc] * (2**lvl if self.bipyramid_on else 1)
+            result_anchors = anchors[top_idxs][keep]
+            for lvl, _, h, w, anc in indexes[top_idxs][keep].tolist():
+                mask_size = self._mask_size(lvl, anc)
                 result_masks.append(
-                    torch.sigmoid(pred_masks[lvl][anc][:, h, w].view(1, cur_size, cur_size))
+                    torch.sigmoid(pred_masks[lvl][anc][:, h, w].view(1, mask_size, mask_size))
                 )
 
         return results, (result_masks, result_anchors)
 
     def preprocess_image(self, batched_inputs):
-        """
-        Normalize, pad and batch the input images.
-        """
         images = [x["image"].to(self.device) for x in batched_inputs]
         images = [(x - self.pixel_mean) / self.pixel_std for x in images]
-        images = ImageList.from_tensors(images, self.backbone.size_divisibility)
-        return images
+        return ImageList.from_tensors(images, self.backbone.size_divisibility)
+
+
+def _conv_tower(in_channels, channels, num_convs):
+    """Returns the tower and the number of its output channels."""
+    layers = []
+    for _ in range(num_convs):
+        layers += [nn.Conv2d(in_channels, channels, kernel_size=3, stride=1, padding=1), nn.ReLU()]
+        in_channels = channels
+    return nn.Sequential(*layers), in_channels
 
 
 class TensorMaskHead(nn.Module):
     def __init__(self, cfg, num_levels, num_anchors, mask_sizes, input_shape: List[ShapeSpec]):
-        """
-        TensorMask head.
-        """
         super().__init__()
-        # fmt: off
-        self.in_features        = cfg.MODEL.TENSOR_MASK.IN_FEATURES
-        in_channels             = input_shape[0].channels
-        num_classes             = cfg.MODEL.TENSOR_MASK.NUM_CLASSES
-        cls_channels            = cfg.MODEL.TENSOR_MASK.CLS_CHANNELS
-        num_convs               = cfg.MODEL.TENSOR_MASK.NUM_CONVS
-        # box parameters
-        bbox_channels           = cfg.MODEL.TENSOR_MASK.BBOX_CHANNELS
-        # mask parameters
-        self.mask_on            = cfg.MODEL.MASK_ON
-        self.mask_sizes         = mask_sizes
-        mask_channels           = cfg.MODEL.TENSOR_MASK.MASK_CHANNELS
-        self.align_on           = cfg.MODEL.TENSOR_MASK.ALIGNED_ON
-        self.bipyramid_on       = cfg.MODEL.TENSOR_MASK.BIPYRAMID_ON
-        # fmt: on
+        tm_cfg = cfg.MODEL.TENSOR_MASK
+        self.in_features = tm_cfg.IN_FEATURES
+        in_channels = input_shape[0].channels
+        num_convs = tm_cfg.NUM_CONVS
+        self.mask_on = cfg.MODEL.MASK_ON
+        self.mask_sizes = mask_sizes
+        self.align_on = tm_cfg.ALIGNED_ON
+        self.bipyramid_on = tm_cfg.BIPYRAMID_ON
 
-        # class subnet
-        cls_subnet = []
-        cur_channels = in_channels
-        for _ in range(num_convs):
-            cls_subnet.append(
-                nn.Conv2d(cur_channels, cls_channels, kernel_size=3, stride=1, padding=1)
-            )
-            cur_channels = cls_channels
-            cls_subnet.append(nn.ReLU())
-
-        self.cls_subnet = nn.Sequential(*cls_subnet)
+        self.cls_subnet, channels = _conv_tower(in_channels, tm_cfg.CLS_CHANNELS, num_convs)
         self.cls_score = nn.Conv2d(
-            cur_channels, num_anchors * num_classes, kernel_size=3, stride=1, padding=1
+            channels, num_anchors * tm_cfg.NUM_CLASSES, kernel_size=3, stride=1, padding=1
         )
-        modules_list = [self.cls_subnet, self.cls_score]
+        self.bbox_subnet, channels = _conv_tower(in_channels, tm_cfg.BBOX_CHANNELS, num_convs)
+        self.bbox_pred = nn.Conv2d(channels, num_anchors * 4, kernel_size=3, stride=1, padding=1)
 
-        # box subnet
-        bbox_subnet = []
-        cur_channels = in_channels
-        for _ in range(num_convs):
-            bbox_subnet.append(
-                nn.Conv2d(cur_channels, bbox_channels, kernel_size=3, stride=1, padding=1)
-            )
-            cur_channels = bbox_channels
-            bbox_subnet.append(nn.ReLU())
-
-        self.bbox_subnet = nn.Sequential(*bbox_subnet)
-        self.bbox_pred = nn.Conv2d(
-            cur_channels, num_anchors * 4, kernel_size=3, stride=1, padding=1
-        )
-        modules_list.extend([self.bbox_subnet, self.bbox_pred])
-
-        # mask subnet
         if self.mask_on:
-            mask_subnet = []
-            cur_channels = in_channels
-            for _ in range(num_convs):
-                mask_subnet.append(
-                    nn.Conv2d(cur_channels, mask_channels, kernel_size=3, stride=1, padding=1)
-                )
-                cur_channels = mask_channels
-                mask_subnet.append(nn.ReLU())
-
-            self.mask_subnet = nn.Sequential(*mask_subnet)
-            modules_list.append(self.mask_subnet)
+            self.mask_subnet, channels = _conv_tower(in_channels, tm_cfg.MASK_CHANNELS, num_convs)
             for mask_size in self.mask_sizes:
-                cur_mask_module = "mask_pred_%02d" % mask_size
                 self.add_module(
-                    cur_mask_module,
-                    nn.Conv2d(
-                        cur_channels, mask_size * mask_size, kernel_size=1, stride=1, padding=0
-                    ),
+                    "mask_pred_%02d" % mask_size,
+                    nn.Conv2d(channels, mask_size * mask_size, kernel_size=1, stride=1, padding=0),
                 )
-                modules_list.append(getattr(self, cur_mask_module))
             if self.align_on:
                 if self.bipyramid_on:
                     for lvl in range(num_levels):
-                        cur_mask_module = "align2nat_%02d" % lvl
-                        lambda_val = 2**lvl
-                        setattr(self, cur_mask_module, SwapAlign2Nat(lambda_val))
-                    # Also the fusing layer, stay at the same channel size
-                    mask_fuse = [
-                        nn.Conv2d(cur_channels, cur_channels, kernel_size=3, stride=1, padding=1),
+                        setattr(self, "align2nat_%02d" % lvl, SwapAlign2Nat(2**lvl))
+                    # fuses the upsampled features of a level with the finest ones
+                    self.mask_fuse = nn.Sequential(
+                        nn.Conv2d(channels, channels, kernel_size=3, stride=1, padding=1),
                         nn.ReLU(),
-                    ]
-                    self.mask_fuse = nn.Sequential(*mask_fuse)
-                    modules_list.append(self.mask_fuse)
+                    )
                 else:
                     self.align2nat = SwapAlign2Nat(1)
 
-        # Initialization
-        for modules in modules_list:
-            for layer in modules.modules():
-                if isinstance(layer, nn.Conv2d):
-                    torch.nn.init.normal_(layer.weight, mean=0, std=0.01)
-                    torch.nn.init.constant_(layer.bias, 0)
+        for layer in self.modules():
+            if isinstance(layer, nn.Conv2d):
+                torch.nn.init.normal_(layer.weight, mean=0, std=0.01)
+                torch.nn.init.constant_(layer.bias, 0)
 
-        # Use prior in model initialization to improve stability
+        # the scores start at a prior probability of 0.01, which stabilizes the training
         bias_value = -(math.log((1 - 0.01) / 0.01))
         torch.nn.init.constant_(self.cls_score.bias, bias_value)
 
     def forward(self, features):
         """
-        Arguments:
-            features (list[Tensor]): FPN feature map tensors in high to low resolution.
-                Each tensor in the list correspond to different feature levels.
-
-        Returns:
-            pred_logits (list[Tensor]): #lvl tensors, each has shape (N, AxK, Hi, Wi).
-                The tensor predicts the classification probability
-                at each spatial position for each of the A anchors and K object
-                classes.
-            pred_deltas (list[Tensor]): #lvl tensors, each has shape (N, Ax4, Hi, Wi).
-                The tensor predicts 4-vector (dx,dy,dw,dh) box
-                regression values for every anchor. These values are the
-                relative offset between the anchor and the ground truth box.
-            pred_masks (list(list[Tensor])): #lvl list of tensors, each is a list of
-                A tensors of shape (N, M_{i,a}, Hi, Wi).
-                The tensor predicts a dense set of M_ixM_i masks at every location.
+        Returns per level the logits (N, A x K, Hi, Wi), the box deltas
+        (N, A x 4, Hi, Wi) and, unless None, a list with the masks
+        (N, M x M, Hi, Wi) of each of the A anchors.
         """
         pred_logits = [self.cls_score(self.cls_subnet(x)) for x in features]
         pred_deltas = [self.bbox_pred(self.bbox_subnet(x)) for x in features]
+        if not self.mask_on:
+            return pred_logits, pred_deltas, None
 
-        pred_masks = None
-        if self.mask_on:
-            mask_feats = [self.mask_subnet(x) for x in features]
-
-            if self.bipyramid_on:
-                mask_feat_high_res = mask_feats[0]
-                H, W = mask_feat_high_res.shape[-2:]
-                mask_feats_up = []
-                for lvl, mask_feat in enumerate(mask_feats):
-                    lambda_val = 2.0**lvl
-                    mask_feat_up = mask_feat
-                    if lvl > 0:
-                        mask_feat_up = F.interpolate(
-                            mask_feat, scale_factor=lambda_val, mode="bilinear", align_corners=False
-                        )
-                    mask_feats_up.append(
-                        self.mask_fuse(mask_feat_up[:, :, :H, :W] + mask_feat_high_res)
-                    )
-                mask_feats = mask_feats_up
-
-            pred_masks = []
+        mask_feats = [self.mask_subnet(x) for x in features]
+        if self.bipyramid_on:
+            mask_feat_high_res = mask_feats[0]
+            H, W = mask_feat_high_res.shape[-2:]
             for lvl, mask_feat in enumerate(mask_feats):
-                cur_masks = []
-                for mask_size in self.mask_sizes:
-                    cur_mask_module = getattr(self, "mask_pred_%02d" % mask_size)
-                    cur_mask = cur_mask_module(mask_feat)
-                    if self.align_on:
-                        if self.bipyramid_on:
-                            cur_mask_module = getattr(self, "align2nat_%02d" % lvl)
-                            cur_mask = cur_mask_module(cur_mask)
-                        else:
-                            cur_mask = self.align2nat(cur_mask)
-                    cur_masks.append(cur_mask)
-                pred_masks.append(cur_masks)
+                if lvl > 0:
+                    mask_feat = F.interpolate(
+                        mask_feat, scale_factor=2.0**lvl, mode="bilinear", align_corners=False
+                    )
+                mask_feats[lvl] = self.mask_fuse(mask_feat[:, :, :H, :W] + mask_feat_high_res)
+
+        pred_masks = []
+        for lvl, mask_feat in enumerate(mask_feats):
+            cur_masks = []
+            for mask_size in self.mask_sizes:
+                cur_mask = getattr(self, "mask_pred_%02d" % mask_size)(mask_feat)
+                if self.align_on:
+                    if self.bipyramid_on:
+                        cur_mask = getattr(self, "align2nat_%02d" % lvl)(cur_mask)
+                    else:
+                        cur_mask = self.align2nat(cur_mask)
+                cur_masks.append(cur_mask)
+            pred_masks.append(cur_masks)
         return pred_logits, pred_deltas, pred_masks

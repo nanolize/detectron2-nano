@@ -1,31 +1,35 @@
-from detectron2.config import LazyCall as L
+from detectron2.config.lazy import LazyCall as L
 from detectron2.layers import ShapeSpec
-from detectron2.modeling.meta_arch import GeneralizedRCNN
+from detectron2.modeling.meta_arch.rcnn import GeneralizedRCNN
 from detectron2.modeling.anchor_generator import DefaultAnchorGenerator
-from detectron2.modeling.backbone.fpn import LastLevelMaxPool
-from detectron2.modeling.backbone import BasicStem, FPN, ResNet
+from detectron2.modeling.backbone.fpn import LastLevelMaxPool, FPN
+from detectron2.modeling.backbone.resnet import BasicStem, ResNet
 from detectron2.modeling.box_regression import Box2BoxTransform
 from detectron2.modeling.matcher import Matcher
 from detectron2.modeling.poolers import ROIPooler
 from detectron2.modeling.proposal_generator import RPN, StandardRPNHead
-from detectron2.modeling.roi_heads import (
-    StandardROIHeads,
-    FastRCNNOutputLayers,
-    MaskRCNNConvUpsampleHead,
-    FastRCNNConvFCHead,
-)
+from detectron2.modeling.roi_heads import StandardROIHeads
+from detectron2.modeling.roi_heads.fast_rcnn import FastRCNNOutputLayers
+from detectron2.modeling.roi_heads.mask_head import MaskRCNNConvUpsampleHead
+from detectron2.modeling.roi_heads.box_head import FastRCNNConvFCHead
 
 from ..data.constants import constants
+
+
+def _pooler(output_size):
+    return L(ROIPooler)(
+        output_size=output_size,
+        scales=(1.0 / 4, 1.0 / 8, 1.0 / 16, 1.0 / 32),
+        sampling_ratio=0,
+        pooler_type="ROIAlignV2",
+    )
+
 
 model = L(GeneralizedRCNN)(
     backbone=L(FPN)(
         bottom_up=L(ResNet)(
             stem=L(BasicStem)(in_channels=3, out_channels=64, norm="FrozenBN"),
-            stages=L(ResNet.make_default_stages)(
-                depth=50,
-                stride_in_1x1=True,
-                norm="FrozenBN",
-            ),
+            stages=L(ResNet.make_default_stages)(depth=50, stride_in_1x1=True, norm="FrozenBN"),
             out_features=["res2", "res3", "res4", "res5"],
         ),
         in_features="${.bottom_up.out_features}",
@@ -59,12 +63,7 @@ model = L(GeneralizedRCNN)(
             thresholds=[0.5], labels=[0, 1], allow_low_quality_matches=False
         ),
         box_in_features=["p2", "p3", "p4", "p5"],
-        box_pooler=L(ROIPooler)(
-            output_size=7,
-            scales=(1.0 / 4, 1.0 / 8, 1.0 / 16, 1.0 / 32),
-            sampling_ratio=0,
-            pooler_type="ROIAlignV2",
-        ),
+        box_pooler=_pooler(7),
         box_head=L(FastRCNNConvFCHead)(
             input_shape=ShapeSpec(channels=256, height=7, width=7),
             conv_dims=[],
@@ -77,12 +76,7 @@ model = L(GeneralizedRCNN)(
             num_classes="${..num_classes}",
         ),
         mask_in_features=["p2", "p3", "p4", "p5"],
-        mask_pooler=L(ROIPooler)(
-            output_size=14,
-            scales=(1.0 / 4, 1.0 / 8, 1.0 / 16, 1.0 / 32),
-            sampling_ratio=0,
-            pooler_type="ROIAlignV2",
-        ),
+        mask_pooler=_pooler(14),
         mask_head=L(MaskRCNNConvUpsampleHead)(
             input_shape=ShapeSpec(channels=256, width=14, height=14),
             num_classes="${..num_classes}",

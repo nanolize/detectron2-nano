@@ -1,6 +1,5 @@
 #!/bin/bash -e
-# Copyright (c) Facebook, Inc. and its affiliates.
-
+# Writes the index.html pages of a directory of wheels laid out as <cuda>/<torch>/*.whl.
 
 root=$(readlink -f $1)
 if [[ -z "$root" ]]; then
@@ -8,39 +7,33 @@ if [[ -z "$root" ]]; then
   exit
 fi
 
-export LC_ALL=C  # reproducible sort
-# NOTE: all sort in this script might not work when xx.10 is released
+export LC_ALL=C  # reproducible sort; breaks when a version xx.10 is released
 
-index=$root/index.html
+# links to the wheel paths on stdin, as index.html of the current directory
+write_index() {
+  echo "Creating $PWD/index.html ..."
+  while read -r whl; do
+    echo "<a href=\"${whl/+/%2B}\">$whl</a><br>"
+  done > index.html
+}
 
-cd "$root"
+list_wheels() {
+  find . -type f -name '*.whl' -printf '%P\n' | sort -r
+}
+
 for cu in cpu cu92 cu100 cu101 cu102 cu110 cu111 cu113; do
   mkdir -p "$root/$cu"
   cd "$root/$cu"
-  echo "Creating $PWD/index.html ..."
-  # First sort by torch version, then stable sort by d2 version with unique.
-  # As a result, the latest torch version for each d2 version is kept.
-  for whl in $(find -type f -name '*.whl' -printf '%P\n' \
-    | sort -k 1 -r  | sort -t '/' -k 2 --stable -r --unique); do
-    echo "<a href=\"${whl/+/%2B}\">$whl</a><br>"
-  done > index.html
-
+  # per detectron2 version, only the wheel of the latest torch version: sort by torch
+  # version, then stable and unique by the file name
+  find -type f -name '*.whl' -printf '%P\n' \
+    | sort -k 1 -r | sort -t '/' -k 2 --stable -r --unique | write_index
 
   for torch in torch*; do
     cd "$root/$cu/$torch"
-
-    # list all whl for each cuda,torch version
-    echo "Creating $PWD/index.html ..."
-    for whl in $(find . -type f -name '*.whl' -printf '%P\n' | sort -r); do
-      echo "<a href=\"${whl/+/%2B}\">$whl</a><br>"
-    done > index.html
+    list_wheels | write_index
   done
 done
 
 cd "$root"
-# Just list everything:
-echo "Creating $index ..."
-for whl in $(find . -type f -name '*.whl' -printf '%P\n' | sort -r); do
-  echo "<a href=\"${whl/+/%2B}\">$whl</a><br>"
-done > "$index"
-
+list_wheels | write_index

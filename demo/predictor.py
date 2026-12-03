@@ -6,7 +6,7 @@ from collections import deque
 import cv2
 import torch
 
-from detectron2.data import MetadataCatalog
+from detectron2.data.catalog import MetadataCatalog
 from detectron2.engine.defaults import DefaultPredictor
 from detectron2.utils.video_visualizer import VideoVisualizer
 from detectron2.utils.visualizer import ColorMode, Visualizer
@@ -14,13 +14,7 @@ from detectron2.utils.visualizer import ColorMode, Visualizer
 
 class VisualizationDemo:
     def __init__(self, cfg, instance_mode=ColorMode.IMAGE, parallel=False):
-        """
-        Args:
-            cfg (CfgNode):
-            instance_mode (ColorMode):
-            parallel (bool): whether to run the model in different processes from visualization.
-                Useful since the visualization logic can be slow.
-        """
+        """`parallel` runs the model in other processes than the (slow) visualization."""
         self.metadata = MetadataCatalog.get(
             cfg.DATASETS.TEST[0] if len(cfg.DATASETS.TEST) else "__unused"
         )
@@ -29,26 +23,22 @@ class VisualizationDemo:
 
         self.parallel = parallel
         if parallel:
-            num_gpu = torch.cuda.device_count()
-            self.predictor = AsyncPredictor(cfg, num_gpus=num_gpu)
+            self.predictor = AsyncPredictor(cfg, num_gpus=torch.cuda.device_count())
         else:
             self.predictor = DefaultPredictor(cfg)
 
     def run_on_image(self, image):
         """
         Args:
-            image (np.ndarray): an image of shape (H, W, C) (in BGR order).
-                This is the format used by OpenCV.
+            image (np.ndarray): (H, W, C) in BGR order.
 
         Returns:
-            predictions (dict): the output of the model.
-            vis_output (VisImage): the visualized image output.
+            dict: the output of the model.
+            VisImage: the visualization, None if there is nothing known to draw.
         """
         vis_output = None
         predictions = self.predictor(image)
-        # Convert image from OpenCV BGR format to Matplotlib RGB format.
-        image = image[:, :, ::-1]
-        visualizer = Visualizer(image, self.metadata, instance_mode=self.instance_mode)
+        visualizer = Visualizer(image[:, :, ::-1], self.metadata, instance_mode=self.instance_mode)
         if "panoptic_seg" in predictions:
             panoptic_seg, segments_info = predictions["panoptic_seg"]
             vis_output = visualizer.draw_panoptic_seg_predictions(
@@ -68,21 +58,17 @@ class VisualizationDemo:
     def _frame_from_video(self, video):
         while video.isOpened():
             success, frame = video.read()
-            if success:
-                yield frame
-            else:
+            if not success:
                 break
+            yield frame
 
     def run_on_video(self, video):
         """
-        Visualizes predictions on frames of the input video.
-
         Args:
-            video (cv2.VideoCapture): a :class:`VideoCapture` object, whose source can be
-                either a webcam or a video file.
+            video (cv2.VideoCapture): a webcam or a video file.
 
         Yields:
-            ndarray: BGR visualizations of each video frame.
+            ndarray: the BGR visualization of each frame.
         """
         video_visualizer = VideoVisualizer(self.metadata, self.instance_mode)
 
@@ -100,41 +86,28 @@ class VisualizationDemo:
                 vis_frame = video_visualizer.draw_sem_seg(
                     frame, predictions["sem_seg"].argmax(dim=0).to(self.cpu_device)
                 )
-
-            # Converts Matplotlib RGB format to OpenCV BGR format
-            vis_frame = cv2.cvtColor(vis_frame.get_image(), cv2.COLOR_RGB2BGR)
-            return vis_frame
+            return cv2.cvtColor(vis_frame.get_image(), cv2.COLOR_RGB2BGR)
 
         frame_gen = self._frame_from_video(video)
-        if self.parallel:
-            buffer_size = self.predictor.default_buffer_size
-
-            frame_data = deque()
-
-            for cnt, frame in enumerate(frame_gen):
-                frame_data.append(frame)
-                self.predictor.put(frame)
-
-                if cnt >= buffer_size:
-                    frame = frame_data.popleft()
-                    predictions = self.predictor.get()
-                    yield process_predictions(frame, predictions)
-
-            while len(frame_data):
-                frame = frame_data.popleft()
-                predictions = self.predictor.get()
-                yield process_predictions(frame, predictions)
-        else:
+        if not self.parallel:
             for frame in frame_gen:
                 yield process_predictions(frame, self.predictor(frame))
+            return
+
+        # Frames wait here while up to `buffer_size` of them are in the predictor.
+        buffer_size = self.predictor.default_buffer_size
+        frame_data = deque()
+        for cnt, frame in enumerate(frame_gen):
+            frame_data.append(frame)
+            self.predictor.put(frame)
+            if cnt >= buffer_size:
+                yield process_predictions(frame_data.popleft(), self.predictor.get())
+        while len(frame_data):
+            yield process_predictions(frame_data.popleft(), self.predictor.get())
 
 
 class AsyncPredictor:
-    """
-    A predictor that runs the model asynchronously, possibly on >1 GPUs.
-    Because rendering the visualization takes considerably amount of time,
-    this helps improve throughput a little bit when rendering videos.
-    """
+    """Runs the model in worker processes, one per GPU, and returns results in input order."""
 
     class _StopToken:
         pass
@@ -154,20 +127,15 @@ class AsyncPredictor:
                 if isinstance(task, AsyncPredictor._StopToken):
                     break
                 idx, data = task
-                result = predictor(data)
-                self.result_queue.put((idx, result))
+                self.result_queue.put((idx, predictor(data)))
 
     def __init__(self, cfg, num_gpus: int = 1):
-        """
-        Args:
-            cfg (CfgNode):
-            num_gpus (int): if 0, will run on CPU
-        """
+        """`num_gpus` 0 runs one worker on the CPU."""
         num_workers = max(num_gpus, 1)
         self.task_queue = mp.Queue(maxsize=num_workers * 3)
         self.result_queue = mp.Queue(maxsize=num_workers * 3)
         self.procs = []
-        for gpuid in range(max(num_gpus, 1)):
+        for gpuid in range(num_workers):
             cfg = cfg.clone()
             cfg.defrost()
             cfg.MODEL.DEVICE = "cuda:{}".format(gpuid) if num_gpus > 0 else "cpu"
@@ -177,6 +145,7 @@ class AsyncPredictor:
 
         self.put_idx = 0
         self.get_idx = 0
+        # Results that arrived before their turn, sorted by index.
         self.result_rank = []
         self.result_data = []
 
@@ -189,14 +158,12 @@ class AsyncPredictor:
         self.task_queue.put((self.put_idx, image))
 
     def get(self):
-        self.get_idx += 1  # the index needed for this request
+        self.get_idx += 1
         if len(self.result_rank) and self.result_rank[0] == self.get_idx:
-            res = self.result_data[0]
-            del self.result_data[0], self.result_rank[0]
-            return res
+            del self.result_rank[0]
+            return self.result_data.pop(0)
 
         while True:
-            # make sure the results are returned in the correct order
             idx, res = self.result_queue.get()
             if idx == self.get_idx:
                 return res

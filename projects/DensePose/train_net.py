@@ -1,25 +1,22 @@
 #!/usr/bin/env python3
 # Copyright (c) Facebook, Inc. and its affiliates.
-
 """
 DensePose Training Script.
-
-This script is similar to the training script in detectron2/tools.
-
-It is an example of how a user might use detectron2 for a new project.
 """
 
 from datetime import timedelta
 
 import detectron2.utils.comm as comm
-from detectron2.config import get_cfg
-from detectron2.engine import DEFAULT_TIMEOUT, default_argument_parser, default_setup, hooks, launch
-from detectron2.evaluation import verify_results
+from detectron2.config.config import get_cfg
+from detectron2.engine import hooks
+from detectron2.engine.defaults import default_argument_parser, default_setup
+from detectron2.engine.launch import DEFAULT_TIMEOUT, launch
+from detectron2.evaluation.testing import verify_results
 from detectron2.utils.file_io import PathManager
 from detectron2.utils.logger import setup_logger
 
-from densepose import add_densepose_config
-from densepose.engine import Trainer
+from densepose.config import add_densepose_config
+from densepose.engine.trainer import Trainer
 from densepose.modeling.densepose_checkpoint import DensePoseCheckpointer
 
 
@@ -30,15 +27,13 @@ def setup(args):
     cfg.merge_from_list(args.opts)
     cfg.freeze()
     default_setup(cfg, args)
-    # Setup logger for "densepose" module
     setup_logger(output=cfg.OUTPUT_DIR, distributed_rank=comm.get_rank(), name="densepose")
     return cfg
 
 
 def main(args):
     cfg = setup(args)
-    # disable strict kwargs checking: allow one to specify path handle
-    # hints through kwargs, like timeout in DP evaluation
+    # lets path handler hints, like the timeout of DensePose evaluation, be given as kwargs
     PathManager.set_strict_kwargs_checking(False)
 
     if args.eval_only:
@@ -81,4 +76,4 @@ def invoke_main() -> None:
 
 
 if __name__ == "__main__":
-    invoke_main()  # pragma: no cover
+    invoke_main()

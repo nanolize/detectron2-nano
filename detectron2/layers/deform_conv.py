@@ -1,4 +1,3 @@
-# Copyright (c) Facebook, Inc. and its affiliates.
 import math
 from functools import lru_cache
 import torch
@@ -47,7 +46,6 @@ class _DeformConv(Function):
         ctx.bufs_ = [input.new_empty(0), input.new_empty(0)]  # columns, ones
 
         if not input.is_cuda:
-            # TODO: let torchvision support full features of our deformconv.
             if deformable_groups != 1:
                 raise NotImplementedError(
                     "Deformable Conv with deformable_groups != 1 is not supported on CPUs!"
@@ -144,15 +142,10 @@ class _DeformConv(Function):
 
     @staticmethod
     def _output_size(input, weight, padding, dilation, stride):
-        channels = weight.size(0)
-        output_size = (input.size(0), channels)
-        for d in range(input.dim() - 2):
-            in_size = input.size(d + 2)
-            pad = padding[d]
-            kernel = dilation[d] * (weight.size(d + 2) - 1) + 1
-            stride_ = stride[d]
-            output_size += ((in_size + (2 * pad) - kernel) // stride_ + 1,)
-        if not all(map(lambda s: s > 0, output_size)):
+        output_size = (input.size(0), weight.size(0)) + tuple(
+            _conv_output_size(input.shape[2:], padding, dilation, weight.shape[2:], stride)
+        )
+        if not all(s > 0 for s in output_size):
             raise ValueError(
                 "convolution input is too small (output would be {})".format(
                     "x".join(map(str, output_size))
@@ -163,15 +156,7 @@ class _DeformConv(Function):
     @staticmethod
     @lru_cache(maxsize=128)
     def _cal_im2col_step(input_size, default_size):
-        """
-        Calculate proper im2col step size, which should be divisible by input_size and not larger
-        than prefer_size. Meanwhile the step size should be as large as possible to be more
-        efficient. So we choose the largest one among all divisors of input_size which are smaller
-        than prefer_size.
-        :param input_size: input batch size .
-        :param default_size: default preferred im2col step size.
-        :return: the largest proper step size.
-        """
+        """An im2col step for a batch of `input_size`: a divisor of it, at most `default_size`."""
         if input_size <= default_size:
             return input_size
         best_step = 1
@@ -206,7 +191,7 @@ class _ModulatedDeformConv(Function):
         ctx.deformable_groups = deformable_groups
         ctx.with_bias = bias is not None
         if not ctx.with_bias:
-            bias = input.new_empty(1)  # fake tensor
+            bias = input.new_empty(1)  # placeholder for the native call
         if not input.is_cuda:
             raise NotImplementedError("Deformable Conv is not supported on CPUs!")
         if (
@@ -281,36 +266,60 @@ class _ModulatedDeformConv(Function):
         if not ctx.with_bias:
             grad_bias = None
 
-        return (
-            grad_input,
-            grad_offset,
-            grad_mask,
-            grad_weight,
-            grad_bias,
-            None,
-            None,
-            None,
-            None,
-            None,
-        )
+        return (grad_input, grad_offset, grad_mask, grad_weight, grad_bias) + (None,) * 5
 
     @staticmethod
     def _infer_shape(ctx, input, weight):
-        n = input.size(0)
-        channels_out = weight.size(0)
-        height, width = input.shape[2:4]
-        kernel_h, kernel_w = weight.shape[2:4]
-        height_out = (
-            height + 2 * ctx.padding - (ctx.dilation * (kernel_h - 1) + 1)
-        ) // ctx.stride + 1
-        width_out = (
-            width + 2 * ctx.padding - (ctx.dilation * (kernel_w - 1) + 1)
-        ) // ctx.stride + 1
-        return n, channels_out, height_out, width_out
+        height_out, width_out = _conv_output_size(
+            input.shape[2:4], ctx.padding, ctx.dilation, weight.shape[2:4], ctx.stride
+        )
+        return input.size(0), weight.size(0), height_out, width_out
 
 
 deform_conv = _DeformConv.apply
 modulated_deform_conv = _ModulatedDeformConv.apply
+
+
+def _conv_output_size(in_size, padding, dilation, kernel_size, stride):
+    """(H, W) of a convolution output; ints or (h, w) pairs."""
+    return [
+        (i + 2 * p - (d * (k - 1) + 1)) // s + 1
+        for i, p, d, k, s in zip(in_size, _pair(padding), _pair(dilation), kernel_size, _pair(stride))
+    ]
+
+
+def _init_deform_conv(self, in_channels, out_channels, kernel_size, groups, bias):
+    self.in_channels = in_channels
+    self.out_channels = out_channels
+    self.kernel_size = _pair(kernel_size)
+    self.groups = groups
+    self.weight = nn.Parameter(torch.Tensor(out_channels, in_channels // groups, *self.kernel_size))
+    self.bias = nn.Parameter(torch.Tensor(out_channels)) if bias else None
+
+    nn.init.kaiming_uniform_(self.weight, nonlinearity="relu")
+    if bias:
+        nn.init.constant_(self.bias, 0)
+
+
+def _empty_output(self, x):
+    output_shape = [x.shape[0], self.weight.shape[0]] + _conv_output_size(
+        x.shape[-2:], self.padding, self.dilation, self.kernel_size, self.stride
+    )
+    return _NewEmptyTensorOp.apply(x, output_shape)
+
+
+def _norm_and_activation(self, x):
+    if self.norm is not None:
+        x = self.norm(x)
+    if self.activation is not None:
+        x = self.activation(x)
+    return x
+
+
+def _extra_repr(self, bias):
+    names = ("in_channels", "out_channels", "kernel_size", "stride", "padding", "dilation")
+    names += ("groups", "deformable_groups")
+    return ", ".join(f"{name}={getattr(self, name)}" for name in names) + f", bias={bias}"
 
 
 class DeformConv(nn.Module):
@@ -329,16 +338,10 @@ class DeformConv(nn.Module):
         activation=None,
     ):
         """
-        Deformable convolution from :paper:`deformconv`.
-
-        Arguments are similar to :class:`Conv2D`. Extra arguments:
-
-        Args:
-            deformable_groups (int): number of groups used in deformable convolution.
-            norm (nn.Module, optional): a normalization layer
-            activation (callable(Tensor) -> Tensor): a callable activation function
+        Deformable convolution from :paper:`deformconv`. Arguments as in Conv2d, plus
+        `deformable_groups` and the `norm` and `activation` applied to the output.
         """
-        super(DeformConv, self).__init__()
+        super().__init__()
 
         assert not bias
         assert in_channels % groups == 0, "in_channels {} cannot be divisible by groups {}".format(
@@ -348,38 +351,17 @@ class DeformConv(nn.Module):
             out_channels % groups == 0
         ), "out_channels {} cannot be divisible by groups {}".format(out_channels, groups)
 
-        self.in_channels = in_channels
-        self.out_channels = out_channels
-        self.kernel_size = _pair(kernel_size)
+        _init_deform_conv(self, in_channels, out_channels, kernel_size, groups, bias)
         self.stride = _pair(stride)
         self.padding = _pair(padding)
         self.dilation = _pair(dilation)
-        self.groups = groups
         self.deformable_groups = deformable_groups
         self.norm = norm
         self.activation = activation
 
-        self.weight = nn.Parameter(
-            torch.Tensor(out_channels, in_channels // self.groups, *self.kernel_size)
-        )
-        self.bias = None
-
-        nn.init.kaiming_uniform_(self.weight, nonlinearity="relu")
-
     def forward(self, x, offset):
         if x.numel() == 0:
-            # When input is empty, we want to return a empty tensor with "correct" shape,
-            # So that the following operations will not panic
-            # if they check for the shape of the tensor.
-            # This computes the height and width of the output tensor
-            output_shape = [
-                (i + 2 * p - (di * (k - 1) + 1)) // s + 1
-                for i, p, di, k, s in zip(
-                    x.shape[-2:], self.padding, self.dilation, self.kernel_size, self.stride
-                )
-            ]
-            output_shape = [x.shape[0], self.weight.shape[0]] + output_shape
-            return _NewEmptyTensorOp.apply(x, output_shape)
+            return _empty_output(self, x)
 
         x = deform_conv(
             x,
@@ -391,23 +373,10 @@ class DeformConv(nn.Module):
             self.groups,
             self.deformable_groups,
         )
-        if self.norm is not None:
-            x = self.norm(x)
-        if self.activation is not None:
-            x = self.activation(x)
-        return x
+        return _norm_and_activation(self, x)
 
     def extra_repr(self):
-        tmpstr = "in_channels=" + str(self.in_channels)
-        tmpstr += ", out_channels=" + str(self.out_channels)
-        tmpstr += ", kernel_size=" + str(self.kernel_size)
-        tmpstr += ", stride=" + str(self.stride)
-        tmpstr += ", padding=" + str(self.padding)
-        tmpstr += ", dilation=" + str(self.dilation)
-        tmpstr += ", groups=" + str(self.groups)
-        tmpstr += ", deformable_groups=" + str(self.deformable_groups)
-        tmpstr += ", bias=False"
-        return tmpstr
+        return _extra_repr(self, False)
 
 
 class ModulatedDeformConv(nn.Module):
@@ -425,51 +394,20 @@ class ModulatedDeformConv(nn.Module):
         norm=None,
         activation=None,
     ):
-        """
-        Modulated deformable convolution from :paper:`deformconv2`.
-
-        Arguments are similar to :class:`Conv2D`. Extra arguments:
-
-        Args:
-            deformable_groups (int): number of groups used in deformable convolution.
-            norm (nn.Module, optional): a normalization layer
-            activation (callable(Tensor) -> Tensor): a callable activation function
-        """
-        super(ModulatedDeformConv, self).__init__()
-        self.in_channels = in_channels
-        self.out_channels = out_channels
-        self.kernel_size = _pair(kernel_size)
+        """Modulated deformable convolution (:paper:`deformconv2`). Arguments as in DeformConv."""
+        super().__init__()
+        _init_deform_conv(self, in_channels, out_channels, kernel_size, groups, bias)
         self.stride = stride
         self.padding = padding
         self.dilation = dilation
-        self.groups = groups
         self.deformable_groups = deformable_groups
         self.with_bias = bias
         self.norm = norm
         self.activation = activation
 
-        self.weight = nn.Parameter(
-            torch.Tensor(out_channels, in_channels // groups, *self.kernel_size)
-        )
-        if bias:
-            self.bias = nn.Parameter(torch.Tensor(out_channels))
-        else:
-            self.bias = None
-
-        nn.init.kaiming_uniform_(self.weight, nonlinearity="relu")
-        if self.bias is not None:
-            nn.init.constant_(self.bias, 0)
-
     def forward(self, x, offset, mask):
         if x.numel() == 0:
-            output_shape = [
-                (i + 2 * p - (di * (k - 1) + 1)) // s + 1
-                for i, p, di, k, s in zip(
-                    x.shape[-2:], self.padding, self.dilation, self.kernel_size, self.stride
-                )
-            ]
-            output_shape = [x.shape[0], self.weight.shape[0]] + output_shape
-            return _NewEmptyTensorOp.apply(x, output_shape)
+            return _empty_output(self, x)
 
         x = modulated_deform_conv(
             x,
@@ -483,29 +421,15 @@ class ModulatedDeformConv(nn.Module):
             self.groups,
             self.deformable_groups,
         )
-        if self.norm is not None:
-            x = self.norm(x)
-        if self.activation is not None:
-            x = self.activation(x)
-        return x
+        return _norm_and_activation(self, x)
 
     def extra_repr(self):
-        tmpstr = "in_channels=" + str(self.in_channels)
-        tmpstr += ", out_channels=" + str(self.out_channels)
-        tmpstr += ", kernel_size=" + str(self.kernel_size)
-        tmpstr += ", stride=" + str(self.stride)
-        tmpstr += ", padding=" + str(self.padding)
-        tmpstr += ", dilation=" + str(self.dilation)
-        tmpstr += ", groups=" + str(self.groups)
-        tmpstr += ", deformable_groups=" + str(self.deformable_groups)
-        tmpstr += ", bias=" + str(self.with_bias)
-        return tmpstr
+        return _extra_repr(self, self.with_bias)
 
 
 try:
     from detectron2 import _C
 except ImportError:
-    # TODO: register ops natively so there is no need to import _C.
     _msg = "detectron2 is not compiled successfully, please build following the instructions!"
     _args = ("detectron2._C", _msg)
     DeformConv = create_dummy_class("DeformConv", *_args)

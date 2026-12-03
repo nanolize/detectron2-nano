@@ -6,23 +6,7 @@ from fvcore.transforms.transform import Transform
 
 
 class ColorAugSSDTransform(Transform):
-    """
-    A color related data augmentation used in Single Shot Multibox Detector (SSD).
-
-    Wei Liu, Dragomir Anguelov, Dumitru Erhan, Christian Szegedy,
-       Scott Reed, Cheng-Yang Fu, Alexander C. Berg.
-       SSD: Single Shot MultiBox Detector. ECCV 2016.
-
-    Implementation based on:
-
-     https://github.com/weiliu89/caffe/blob
-       /4817bf8b4200b35ada8ed0dc378dceaf38c539e4
-       /src/caffe/util/im_transforms.cpp
-
-     https://github.com/chainer/chainercv/blob
-       /7159616642e0be7c5b3ef380b848e16b7e99355b/chainercv
-       /links/model/ssd/transforms.py
-    """
+    """The color augmentation of SSD; each step is applied with probability 1/2."""
 
     def __init__(
         self,
@@ -37,8 +21,12 @@ class ColorAugSSDTransform(Transform):
         super().__init__()
         assert img_format in ["BGR", "RGB"]
         self.is_rgb = img_format == "RGB"
-        del img_format
-        self._set_attributes(locals())
+        self.brightness_delta = brightness_delta
+        self.contrast_low = contrast_low
+        self.contrast_high = contrast_high
+        self.saturation_low = saturation_low
+        self.saturation_high = saturation_high
+        self.hue_delta = hue_delta
 
     def apply_coords(self, coords):
         return coords
@@ -50,22 +38,18 @@ class ColorAugSSDTransform(Transform):
         if self.is_rgb:
             img = img[:, :, [2, 1, 0]]
         img = self.brightness(img)
-        if random.randrange(2):
-            img = self.contrast(img)
-            img = self.saturation(img)
-            img = self.hue(img)
-        else:
-            img = self.saturation(img)
-            img = self.hue(img)
-            img = self.contrast(img)
+        steps = [self.contrast, self.saturation, self.hue]
+        if not random.randrange(2):
+            steps = steps[1:] + steps[:1]
+        for step in steps:
+            img = step(img)
         if self.is_rgb:
             img = img[:, :, [2, 1, 0]]
         return img
 
     def convert(self, img, alpha=1, beta=0):
         img = img.astype(np.float32) * alpha + beta
-        img = np.clip(img, 0, 255)
-        return img.astype(np.uint8)
+        return np.clip(img, 0, 255).astype(np.uint8)
 
     def brightness(self, img):
         if random.randrange(2):
@@ -91,8 +75,7 @@ class ColorAugSSDTransform(Transform):
     def hue(self, img):
         if random.randrange(2):
             img = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
-            img[:, :, 0] = (
-                img[:, :, 0].astype(int) + random.randint(-self.hue_delta, self.hue_delta)
-            ) % 180
+            shift = random.randint(-self.hue_delta, self.hue_delta)
+            img[:, :, 0] = (img[:, :, 0].astype(int) + shift) % 180
             return cv2.cvtColor(img, cv2.COLOR_HSV2BGR)
         return img

@@ -1,4 +1,3 @@
-# Copyright (c) Facebook, Inc. and its affiliates.
 import contextlib
 import io
 import itertools
@@ -12,7 +11,7 @@ from typing import Optional
 from PIL import Image
 from tabulate import tabulate
 
-from detectron2.data import MetadataCatalog
+from detectron2.data.catalog import MetadataCatalog
 from detectron2.utils import comm
 from detectron2.utils.file_io import PathManager
 
@@ -23,18 +22,11 @@ logger = logging.getLogger(__name__)
 
 class COCOPanopticEvaluator(DatasetEvaluator):
     """
-    Evaluate Panoptic Quality metrics on COCO using PanopticAPI.
-    It saves panoptic segmentation prediction in `output_dir`
-
-    It contains a synchronize call and has to be called from all workers.
+    Panoptic Quality on COCO-format panoptic annotations, computed with panopticapi.
+    evaluate() synchronizes and has to be called on all ranks.
     """
 
     def __init__(self, dataset_name: str, output_dir: Optional[str] = None):
-        """
-        Args:
-            dataset_name: name of the dataset
-            output_dir: output directory to save results for evaluation.
-        """
         self._metadata = MetadataCatalog.get(dataset_name)
         self._thing_contiguous_id_to_dataset_id = {
             v: k for k, v in self._metadata.thing_dataset_id_to_contiguous_id.items()
@@ -51,18 +43,16 @@ class COCOPanopticEvaluator(DatasetEvaluator):
         self._predictions = []
 
     def _convert_category_id(self, segment_info):
+        # Without "isthing" the category id already is the dataset's.
         isthing = segment_info.pop("isthing", None)
         if isthing is None:
-            # the model produces panoptic category id directly. No more conversion needed
             return segment_info
-        if isthing is True:
-            segment_info["category_id"] = self._thing_contiguous_id_to_dataset_id[
-                segment_info["category_id"]
-            ]
-        else:
-            segment_info["category_id"] = self._stuff_contiguous_id_to_dataset_id[
-                segment_info["category_id"]
-            ]
+        ids = (
+            self._thing_contiguous_id_to_dataset_id
+            if isthing is True
+            else self._stuff_contiguous_id_to_dataset_id
+        )
+        segment_info["category_id"] = ids[segment_info["category_id"]]
         return segment_info
 
     def process(self, inputs, outputs):
@@ -72,54 +62,44 @@ class COCOPanopticEvaluator(DatasetEvaluator):
             panoptic_img, segments_info = output["panoptic_seg"]
             panoptic_img = panoptic_img.cpu().numpy()
             if segments_info is None:
-                # If "segments_info" is None, we assume "panoptic_img" is a
-                # H*W int32 image storing the panoptic_id in the format of
-                # category_id * label_divisor + instance_id. We reserve -1 for
-                # VOID label, and add 1 to panoptic_img since the official
-                # evaluation script uses 0 for VOID label.
+                # The image holds category_id * label_divisor + instance_id, and -1 for void.
+                # panopticapi takes 0 for void, so all ids move up by one.
                 label_divisor = self._metadata.label_divisor
+                thing_ids = self._metadata.thing_dataset_id_to_contiguous_id.values()
                 segments_info = []
                 for panoptic_label in np.unique(panoptic_img):
                     if panoptic_label == -1:
-                        # VOID region.
                         continue
                     pred_class = panoptic_label // label_divisor
-                    isthing = (
-                        pred_class in self._metadata.thing_dataset_id_to_contiguous_id.values()
-                    )
                     segments_info.append(
                         {
                             "id": int(panoptic_label) + 1,
                             "category_id": int(pred_class),
-                            "isthing": bool(isthing),
+                            "isthing": bool(pred_class in thing_ids),
                         }
                     )
-                # Official evaluation script uses 0 for VOID label.
                 panoptic_img += 1
 
-            file_name = os.path.basename(input["file_name"])
-            file_name_png = os.path.splitext(file_name)[0] + ".png"
+            file_name_png = os.path.splitext(os.path.basename(input["file_name"]))[0] + ".png"
             with io.BytesIO() as out:
                 Image.fromarray(id2rgb(panoptic_img)).save(out, format="PNG")
-                segments_info = [self._convert_category_id(x) for x in segments_info]
                 self._predictions.append(
                     {
                         "image_id": input["image_id"],
                         "file_name": file_name_png,
                         "png_string": out.getvalue(),
-                        "segments_info": segments_info,
+                        "segments_info": [self._convert_category_id(x) for x in segments_info],
                     }
                 )
 
     def evaluate(self):
         comm.synchronize()
 
-        self._predictions = comm.gather(self._predictions)
-        self._predictions = list(itertools.chain(*self._predictions))
+        self._predictions = list(itertools.chain(*comm.gather(self._predictions)))
         if not comm.is_main_process():
             return
 
-        # PanopticApi requires local files
+        # panopticapi reads local files
         gt_json = PathManager.get_local_path(self._metadata.panoptic_json)
         gt_folder = PathManager.get_local_path(self._metadata.panoptic_root)
 
@@ -133,8 +113,7 @@ class COCOPanopticEvaluator(DatasetEvaluator):
                 json_data = json.load(f)
             json_data["annotations"] = self._predictions
 
-            output_dir = self._output_dir or pred_dir
-            predictions_json = os.path.join(output_dir, "predictions.json")
+            predictions_json = os.path.join(self._output_dir or pred_dir, "predictions.json")
             with PathManager.open(predictions_json, "w") as f:
                 f.write(json.dumps(json_data))
 
@@ -149,30 +128,26 @@ class COCOPanopticEvaluator(DatasetEvaluator):
                 )
 
         res = {}
-        res["PQ"] = 100 * pq_res["All"]["pq"]
-        res["SQ"] = 100 * pq_res["All"]["sq"]
-        res["RQ"] = 100 * pq_res["All"]["rq"]
-        res["PQ_th"] = 100 * pq_res["Things"]["pq"]
-        res["SQ_th"] = 100 * pq_res["Things"]["sq"]
-        res["RQ_th"] = 100 * pq_res["Things"]["rq"]
-        res["PQ_st"] = 100 * pq_res["Stuff"]["pq"]
-        res["SQ_st"] = 100 * pq_res["Stuff"]["sq"]
-        res["RQ_st"] = 100 * pq_res["Stuff"]["rq"]
+        for name, suffix in [("All", ""), ("Things", "_th"), ("Stuff", "_st")]:
+            for metric in ["PQ", "SQ", "RQ"]:
+                res[metric + suffix] = 100 * pq_res[name][metric.lower()]
 
-        results = OrderedDict({"panoptic_seg": res})
         _print_panoptic_results(pq_res)
-
-        return results
+        return OrderedDict({"panoptic_seg": res})
 
 
 def _print_panoptic_results(pq_res):
-    headers = ["", "PQ", "SQ", "RQ", "#categories"]
-    data = []
-    for name in ["All", "Things", "Stuff"]:
-        row = [name] + [pq_res[name][k] * 100 for k in ["pq", "sq", "rq"]] + [pq_res[name]["n"]]
-        data.append(row)
+    data = [
+        [name] + [pq_res[name][k] * 100 for k in ["pq", "sq", "rq"]] + [pq_res[name]["n"]]
+        for name in ["All", "Things", "Stuff"]
+    ]
     table = tabulate(
-        data, headers=headers, tablefmt="pipe", floatfmt=".3f", stralign="center", numalign="center"
+        data,
+        headers=["", "PQ", "SQ", "RQ", "#categories"],
+        tablefmt="pipe",
+        floatfmt=".3f",
+        stralign="center",
+        numalign="center",
     )
     logger.info("Panoptic Evaluation Results:\n" + table)
 

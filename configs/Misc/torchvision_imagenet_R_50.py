@@ -1,14 +1,6 @@
-"""
-An example config file to train a ImageNet classifier with detectron2.
-Model and dataloader both come from torchvision.
-This shows how to use detectron2 as a general engine for any new models and tasks.
-
-To run, use the following command:
-
-python tools/lazyconfig_train_net.py --config-file configs/Misc/torchvision_imagenet_R_50.py \
-    --num-gpus 8 dataloader.train.dataset.root=/path/to/imagenet/
-
-"""
+# Trains an ImageNet classifier of torchvision with detectron2:
+#   tools/lazyconfig_train_net.py --config-file configs/Misc/torchvision_imagenet_R_50.py \
+#       --num-gpus 8 dataloader.train.dataset.root=/path/to/imagenet/
 
 import torch
 from torch import nn
@@ -21,19 +13,11 @@ from fvcore.common.param_scheduler import MultiStepParamScheduler
 
 from detectron2.solver import WarmupParamScheduler
 from detectron2.solver.build import get_default_optimizer_params
-from detectron2.config import LazyCall as L
+from detectron2.config.lazy import LazyCall as L
 from detectron2.model_zoo import get_config
 from detectron2.data.samplers import TrainingSampler, InferenceSampler
 from detectron2.evaluation import DatasetEvaluator
 from detectron2.utils import comm
-
-
-"""
-Note: Here we put reusable code (models, evaluation, data) together with configs just as a
-proof-of-concept, to easily demonstrate what's needed to train a ImageNet classifier in detectron2.
-Writing code in configs offers extreme flexibility but is often not a good engineering practice.
-In practice, you might want to put code in your project and import them instead.
-"""
 
 
 def build_data_loader(dataset, batch_size, num_workers, training=True):
@@ -59,10 +43,8 @@ class ClassificationNet(nn.Module):
         image, label = inputs
         pred = self.model(image.to(self.device))
         if self.training:
-            label = label.to(self.device)
-            return F.cross_entropy(pred, label)
-        else:
-            return pred
+            return F.cross_entropy(pred, label.to(self.device))
+        return pred
 
 
 class ClassificationAcc(DatasetEvaluator):
@@ -81,22 +63,26 @@ class ClassificationAcc(DatasetEvaluator):
         return {"accuracy": corr / total}
 
 
-# --- End of code that could be in a project and be imported
-
-
-dataloader = OmegaConf.create()
-dataloader.train = L(build_data_loader)(
-    dataset=L(torchvision.datasets.ImageNet)(
-        root="/path/to/imagenet",
-        split="train",
+def _imagenet(root, split, transforms):
+    return L(torchvision.datasets.ImageNet)(
+        root=root,
+        split=split,
         transform=L(T.Compose)(
-            transforms=[
-                L(T.RandomResizedCrop)(size=224),
-                L(T.RandomHorizontalFlip)(),
+            transforms=transforms
+            + [
                 T.ToTensor(),
                 L(T.Normalize)(mean=(0.485, 0.456, 0.406), std=(0.229, 0.224, 0.225)),
             ]
         ),
+    )
+
+
+dataloader = OmegaConf.create()
+dataloader.train = L(build_data_loader)(
+    dataset=_imagenet(
+        "/path/to/imagenet",
+        "train",
+        [L(T.RandomResizedCrop)(size=224), L(T.RandomHorizontalFlip)()],
     ),
     batch_size=256 // 8,
     num_workers=4,
@@ -104,17 +90,8 @@ dataloader.train = L(build_data_loader)(
 )
 
 dataloader.test = L(build_data_loader)(
-    dataset=L(torchvision.datasets.ImageNet)(
-        root="${...train.dataset.root}",
-        split="val",
-        transform=L(T.Compose)(
-            transforms=[
-                L(T.Resize)(size=256),
-                L(T.CenterCrop)(size=224),
-                T.ToTensor(),
-                L(T.Normalize)(mean=(0.485, 0.456, 0.406), std=(0.229, 0.224, 0.225)),
-            ]
-        ),
+    dataset=_imagenet(
+        "${...train.dataset.root}", "val", [L(T.Resize)(size=256), L(T.CenterCrop)(size=224)]
     ),
     batch_size=256 // 8,
     num_workers=4,
@@ -126,7 +103,6 @@ dataloader.evaluator = L(ClassificationAcc)()
 model = L(ClassificationNet)(
     model=(ResNet)(block=Bottleneck, layers=[3, 4, 6, 3], zero_init_residual=True)
 )
-
 
 optimizer = L(torch.optim.SGD)(
     params=L(get_default_optimizer_params)(),
@@ -142,7 +118,6 @@ lr_multiplier = L(WarmupParamScheduler)(
     warmup_length=1 / 100,
     warmup_factor=0.1,
 )
-
 
 train = get_config("common/train.py").train
 train.init_checkpoint = None

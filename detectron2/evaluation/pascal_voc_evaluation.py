@@ -1,6 +1,3 @@
-# -*- coding: utf-8 -*-
-# Copyright (c) Facebook, Inc. and its affiliates.
-
 import logging
 import numpy as np
 import os
@@ -10,7 +7,7 @@ from collections import OrderedDict, defaultdict
 from functools import lru_cache
 import torch
 
-from detectron2.data import MetadataCatalog
+from detectron2.data.catalog import MetadataCatalog
 from detectron2.utils import comm
 from detectron2.utils.file_io import PathManager
 
@@ -19,24 +16,14 @@ from .evaluator import DatasetEvaluator
 
 class PascalVOCDetectionEvaluator(DatasetEvaluator):
     """
-    Evaluate Pascal VOC style AP for Pascal VOC dataset.
-    It contains a synchronization, therefore has to be called from all ranks.
-
-    Note that the concept of AP can be implemented in different ways and may not
-    produce identical results. This class mimics the implementation of the official
-    Pascal VOC Matlab API, and should produce similar but not identical results to the
-    official API.
+    Pascal VOC style AP, after the official Matlab API but not identical to it.
+    evaluate() gathers from all ranks and has to be called on each.
     """
 
     def __init__(self, dataset_name):
-        """
-        Args:
-            dataset_name (str): name of the dataset, e.g., "voc_2007_test"
-        """
         self._dataset_name = dataset_name
         meta = MetadataCatalog.get(dataset_name)
 
-        # Too many tiny files, download all to local for speed.
         annotation_dir_local = PathManager.get_local_path(
             os.path.join(meta.dirname, "Annotations/")
         )
@@ -49,7 +36,8 @@ class PascalVOCDetectionEvaluator(DatasetEvaluator):
         self._logger = logging.getLogger(__name__)
 
     def reset(self):
-        self._predictions = defaultdict(list)  # class name -> list of prediction strings
+        # class id -> lines "image_id score xmin ymin xmax ymax"
+        self._predictions = defaultdict(list)
 
     def process(self, inputs, outputs):
         for input, output in zip(inputs, outputs):
@@ -58,20 +46,14 @@ class PascalVOCDetectionEvaluator(DatasetEvaluator):
             boxes = instances.pred_boxes.tensor.numpy()
             scores = instances.scores.tolist()
             classes = instances.pred_classes.tolist()
-            for box, score, cls in zip(boxes, scores, classes):
-                xmin, ymin, xmax, ymax = box
-                # The inverse of data loading logic in `datasets/pascal_voc.py`
-                xmin += 1
-                ymin += 1
+            for (xmin, ymin, xmax, ymax), score, cls in zip(boxes, scores, classes):
+                # back to the 1-based xmin, ymin of the annotations, see load_voc_instances
                 self._predictions[cls].append(
-                    f"{image_id} {score:.3f} {xmin:.1f} {ymin:.1f} {xmax:.1f} {ymax:.1f}"
+                    f"{image_id} {score:.3f} {xmin + 1:.1f} {ymin + 1:.1f} {xmax:.1f} {ymax:.1f}"
                 )
 
     def evaluate(self):
-        """
-        Returns:
-            dict: has a key "segm", whose value is a dict of "AP", "AP50", and "AP75".
-        """
+        """Returns {"bbox": {"AP", "AP50", "AP75"}}, on the main process only."""
         all_predictions = comm.gather(self._predictions, dst=0)
         if not comm.is_main_process():
             return
@@ -91,12 +73,10 @@ class PascalVOCDetectionEvaluator(DatasetEvaluator):
         with tempfile.TemporaryDirectory(prefix="pascal_voc_eval_") as dirname:
             res_file_template = os.path.join(dirname, "{}.txt")
 
-            aps = defaultdict(list)  # iou -> ap per class
+            aps = defaultdict(list)  # IoU threshold in percent -> AP of each class
             for cls_id, cls_name in enumerate(self._class_names):
-                lines = predictions.get(cls_id, [""])
-
                 with open(res_file_template.format(cls_name), "w") as f:
-                    f.write("\n".join(lines))
+                    f.write("\n".join(predictions.get(cls_id, [""])))
 
                 for thresh in range(50, 100, 5):
                     rec, prec, ap = voc_eval(
@@ -109,192 +89,116 @@ class PascalVOCDetectionEvaluator(DatasetEvaluator):
                     )
                     aps[thresh].append(ap * 100)
 
-        ret = OrderedDict()
         mAP = {iou: np.mean(x) for iou, x in aps.items()}
-        ret["bbox"] = {"AP": np.mean(list(mAP.values())), "AP50": mAP[50], "AP75": mAP[75]}
-        return ret
+        return OrderedDict(
+            bbox={"AP": np.mean(list(mAP.values())), "AP50": mAP[50], "AP75": mAP[75]}
+        )
 
 
-##############################################################################
-#
-# Below code is modified from
-# https://github.com/rbgirshick/py-faster-rcnn/blob/master/lib/datasets/voc_eval.py
-# --------------------------------------------------------
-# Fast/er R-CNN
-# Licensed under The MIT License [see LICENSE for details]
-# Written by Bharath Hariharan
-# --------------------------------------------------------
-
-"""Python implementation of the PASCAL VOC devkit's AP evaluation code."""
+# The evaluation below follows voc_eval.py of py-faster-rcnn
+# (https://github.com/rbgirshick/py-faster-rcnn, MIT License, written by Bharath Hariharan).
 
 
 @lru_cache(maxsize=None)
 def parse_rec(filename):
-    """Parse a PASCAL VOC xml file."""
     with PathManager.open(filename) as f:
         tree = ET.parse(f)
     objects = []
     for obj in tree.findall("object"):
-        obj_struct = {}
-        obj_struct["name"] = obj.find("name").text
-        obj_struct["pose"] = obj.find("pose").text
-        obj_struct["truncated"] = int(obj.find("truncated").text)
-        obj_struct["difficult"] = int(obj.find("difficult").text)
         bbox = obj.find("bndbox")
-        obj_struct["bbox"] = [
-            int(bbox.find("xmin").text),
-            int(bbox.find("ymin").text),
-            int(bbox.find("xmax").text),
-            int(bbox.find("ymax").text),
-        ]
-        objects.append(obj_struct)
-
+        objects.append(
+            {
+                "name": obj.find("name").text,
+                "pose": obj.find("pose").text,
+                "truncated": int(obj.find("truncated").text),
+                "difficult": int(obj.find("difficult").text),
+                "bbox": [int(bbox.find(x).text) for x in ["xmin", "ymin", "xmax", "ymax"]],
+            }
+        )
     return objects
 
 
 def voc_ap(rec, prec, use_07_metric=False):
-    """Compute VOC AP given precision and recall. If use_07_metric is true, uses
-    the VOC 07 11-point method (default:False).
-    """
+    """AP of a precision/recall curve: VOC07's 11 point average, or the area under it."""
     if use_07_metric:
-        # 11 point metric
         ap = 0.0
         for t in np.arange(0.0, 1.1, 0.1):
-            if np.sum(rec >= t) == 0:
-                p = 0
-            else:
-                p = np.max(prec[rec >= t])
+            p = np.max(prec[rec >= t]) if np.sum(rec >= t) else 0
             ap = ap + p / 11.0
-    else:
-        # correct AP calculation
-        # first append sentinel values at the end
-        mrec = np.concatenate(([0.0], rec, [1.0]))
-        mpre = np.concatenate(([0.0], prec, [0.0]))
+        return ap
 
-        # compute the precision envelope
-        for i in range(mpre.size - 1, 0, -1):
-            mpre[i - 1] = np.maximum(mpre[i - 1], mpre[i])
-
-        # to calculate area under PR curve, look for points
-        # where X axis (recall) changes value
-        i = np.where(mrec[1:] != mrec[:-1])[0]
-
-        # and sum (\Delta recall) * prec
-        ap = np.sum((mrec[i + 1] - mrec[i]) * mpre[i + 1])
-    return ap
+    mrec = np.concatenate(([0.0], rec, [1.0]))
+    mpre = np.concatenate(([0.0], prec, [0.0]))
+    # precision envelope: the best precision at this recall or beyond
+    mpre = np.maximum.accumulate(mpre[::-1])[::-1]
+    i = np.where(mrec[1:] != mrec[:-1])[0]
+    return np.sum((mrec[i + 1] - mrec[i]) * mpre[i + 1])
 
 
 def voc_eval(detpath, annopath, imagesetfile, classname, ovthresh=0.5, use_07_metric=False):
-    """rec, prec, ap = voc_eval(detpath,
-                                annopath,
-                                imagesetfile,
-                                classname,
-                                [ovthresh],
-                                [use_07_metric])
-
-    Top level function that does the PASCAL VOC evaluation.
-
-    detpath: Path to detections
-        detpath.format(classname) should produce the detection results file.
-    annopath: Path to annotations
-        annopath.format(imagename) should be the xml annotations file.
-    imagesetfile: Text file containing the list of images, one image per line.
-    classname: Category name (duh)
-    [ovthresh]: Overlap threshold (default = 0.5)
-    [use_07_metric]: Whether to use VOC07's 11 point AP computation
-        (default False)
     """
-    # assumes detections are in detpath.format(classname)
-    # assumes annotations are in annopath.format(imagename)
-    # assumes imagesetfile is a text file with each line an image name
+    Returns (recall, precision, AP) of one class at the IoU threshold `ovthresh`.
 
-    # first load gt
-    # read list of images
+    detpath.format(classname) is the file of detections, annopath.format(imagename) the xml
+    file of an image, and imagesetfile lists the image names, one per line.
+    """
     with PathManager.open(imagesetfile, "r") as f:
-        lines = f.readlines()
-    imagenames = [x.strip() for x in lines]
+        imagenames = [x.strip() for x in f.readlines()]
 
-    # load annots
-    recs = {}
-    for imagename in imagenames:
-        recs[imagename] = parse_rec(annopath.format(imagename))
-
-    # extract gt objects for this class
+    # image name -> (boxes of the class, difficult flags, detected flags)
     class_recs = {}
     npos = 0
     for imagename in imagenames:
-        R = [obj for obj in recs[imagename] if obj["name"] == classname]
-        bbox = np.array([x["bbox"] for x in R])
-        difficult = np.array([x["difficult"] for x in R]).astype(bool)
-        # difficult = np.array([False for x in R]).astype(bool)  # treat all "difficult" as GT
-        det = [False] * len(R)
+        objs = [o for o in parse_rec(annopath.format(imagename)) if o["name"] == classname]
+        difficult = np.array([o["difficult"] for o in objs]).astype(bool)
         npos = npos + sum(~difficult)
-        class_recs[imagename] = {"bbox": bbox, "difficult": difficult, "det": det}
+        class_recs[imagename] = (
+            np.array([o["bbox"] for o in objs]).astype(float),
+            difficult,
+            [False] * len(objs),
+        )
 
-    # read dets
-    detfile = detpath.format(classname)
-    with open(detfile, "r") as f:
-        lines = f.readlines()
-
-    splitlines = [x.strip().split(" ") for x in lines]
+    with open(detpath.format(classname), "r") as f:
+        splitlines = [x.strip().split(" ") for x in f.readlines()]
     image_ids = [x[0] for x in splitlines]
     confidence = np.array([float(x[1]) for x in splitlines])
     BB = np.array([[float(z) for z in x[2:]] for x in splitlines]).reshape(-1, 4)
 
-    # sort by confidence
-    sorted_ind = np.argsort(-confidence)
-    BB = BB[sorted_ind, :]
-    image_ids = [image_ids[x] for x in sorted_ind]
-
-    # go down dets and mark TPs and FPs
-    nd = len(image_ids)
-    tp = np.zeros(nd)
-    fp = np.zeros(nd)
-    for d in range(nd):
-        R = class_recs[image_ids[d]]
-        bb = BB[d, :].astype(float)
+    order = np.argsort(-confidence)
+    tp = np.zeros(len(order))
+    fp = np.zeros(len(order))
+    for d, k in enumerate(order):
+        gt, difficult, detected = class_recs[image_ids[k]]
+        bb = BB[k]
         ovmax = -np.inf
-        BBGT = R["bbox"].astype(float)
-
-        if BBGT.size > 0:
-            # compute overlaps
-            # intersection
-            ixmin = np.maximum(BBGT[:, 0], bb[0])
-            iymin = np.maximum(BBGT[:, 1], bb[1])
-            ixmax = np.minimum(BBGT[:, 2], bb[2])
-            iymax = np.minimum(BBGT[:, 3], bb[3])
-            iw = np.maximum(ixmax - ixmin + 1.0, 0.0)
-            ih = np.maximum(iymax - iymin + 1.0, 0.0)
+        if gt.size > 0:
+            # boxes are inclusive pixel indices, hence the +1
+            iw = np.maximum(np.minimum(gt[:, 2], bb[2]) - np.maximum(gt[:, 0], bb[0]) + 1.0, 0.0)
+            ih = np.maximum(np.minimum(gt[:, 3], bb[3]) - np.maximum(gt[:, 1], bb[1]) + 1.0, 0.0)
             inters = iw * ih
-
-            # union
-            uni = (
+            union = (
                 (bb[2] - bb[0] + 1.0) * (bb[3] - bb[1] + 1.0)
-                + (BBGT[:, 2] - BBGT[:, 0] + 1.0) * (BBGT[:, 3] - BBGT[:, 1] + 1.0)
+                + (gt[:, 2] - gt[:, 0] + 1.0) * (gt[:, 3] - gt[:, 1] + 1.0)
                 - inters
             )
-
-            overlaps = inters / uni
-            ovmax = np.max(overlaps)
+            overlaps = inters / union
             jmax = np.argmax(overlaps)
+            ovmax = overlaps[jmax]
 
         if ovmax > ovthresh:
-            if not R["difficult"][jmax]:
-                if not R["det"][jmax]:
-                    tp[d] = 1.0
-                    R["det"][jmax] = 1
-                else:
+            # Matches of difficult boxes count as neither; a second match of a box is false.
+            if not difficult[jmax]:
+                if detected[jmax]:
                     fp[d] = 1.0
+                else:
+                    tp[d] = 1.0
+                    detected[jmax] = True
         else:
             fp[d] = 1.0
 
-    # compute precision recall
     fp = np.cumsum(fp)
     tp = np.cumsum(tp)
     rec = tp / float(npos)
-    # avoid divide by zero in case the first detection matches a difficult
-    # ground truth
+    # tp + fp is 0 while only difficult boxes are matched
     prec = tp / np.maximum(tp + fp, np.finfo(np.float64).eps)
-    ap = voc_ap(rec, prec, use_07_metric)
-
-    return rec, prec, ap
+    return rec, prec, voc_ap(rec, prec, use_07_metric)

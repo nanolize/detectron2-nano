@@ -1,3 +1,12 @@
+> [!IMPORTANT]
+> **This repository is a [*nanolized*](https://nanolize.github.io/nanolize-project-page/) rewrite of [`facebookresearch/detectron2`](https://github.com/facebookresearch/detectron2/tree/247691a1c292654867deb35cabb27f18d75a1363)** (`247691a1`).
+> **−36.0% rewritten tokens** (`576,472 → 368,720`) · **96 / 96 capabilities kept** · **222 / 222 frozen behavior checks pass** · **2 / 2 CPU performance criteria pass**
+>
+> 👉 **Read [`README_NANO.md`](README_NANO.md)** for full nanolization metrics, verification evidence, benchmarks, differences from upstream, and known gaps, or view the **[interactive verification demo](https://nanolize.github.io/nanolize-project-page/results/detectron2/)**.
+> The original upstream README is preserved below.
+
+---
+
 <img src=".github/Detectron2-Logo-Horz.svg" width="300" >
 
 Detectron2 is Facebook AI Research's next generation library
@@ -39,7 +48,7 @@ And see [projects/](projects/) for some projects that are built on top of detect
 
 ## Model Zoo and Baselines
 
-We provide a large set of baseline results and trained models available for download in the [Detectron2 Model Zoo](MODEL_ZOO.md).
+We provide a large set of baseline results and trained models available for download in the [Detectron2 Model Zoo](https://github.com/facebookresearch/detectron2/blob/247691a1c292654867deb35cabb27f18d75a1363/MODEL_ZOO.md).
 
 ## License
 
@@ -47,7 +56,7 @@ Detectron2 is released under the [Apache 2.0 license](LICENSE).
 
 ## Citing Detectron2
 
-If you use Detectron2 in your research or wish to refer to the baseline results published in the [Model Zoo](MODEL_ZOO.md), please use the following BibTeX entry.
+If you use Detectron2 in your research or wish to refer to the baseline results published in the [Model Zoo](https://github.com/facebookresearch/detectron2/blob/247691a1c292654867deb35cabb27f18d75a1363/MODEL_ZOO.md), please use the following BibTeX entry.
 
 ```BibTeX
 @misc{wu2019detectron2,

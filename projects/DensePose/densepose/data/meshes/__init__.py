@@ -1,7 +1,3 @@
-# Copyright (c) Facebook, Inc. and its affiliates. All Rights Reserved
-
-# pyre-unsafe
-
-from . import builtin
+from . import builtin  # registers the builtin meshes
 
 __all__ = [k for k in globals().keys() if "builtin" not in k and not k.startswith("_")]

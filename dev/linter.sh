@@ -1,18 +1,14 @@
 #!/bin/bash -e
-# Copyright (c) Facebook, Inc. and its affiliates.
+# Formats and lints the whole repository.
 
-# cd to detectron2 project root
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
-{
-  black --version | grep -E "25\." > /dev/null
-} || {
+if ! black --version | grep -E "25\." > /dev/null; then
   echo "Linter requires 'black==25.*' !"
   exit 1
-}
+fi
 
-ISORT_VERSION=$(isort --version-number)
-if [[ "$ISORT_VERSION" != 4.3* ]]; then
+if [[ "$(isort --version-number)" != 4.3* ]]; then
   echo "Linter requires isort==4.3.21 !"
   exit 1
 fi
@@ -31,10 +27,6 @@ if [ -x "$(command -v flake8)" ]; then
 else
   python3 -m flake8 .
 fi
-
-# echo "Running mypy ..."
-# Pytorch does not have enough type annotations
-# mypy detectron2/solver detectron2/structures detectron2/config
 
 echo "Running clang-format ..."
 find . -regex ".*\.\(cpp\|c\|cc\|cu\|cxx\|h\|hh\|hpp\|hxx\|tcc\|mm\|m\)" -print0 | xargs -0 clang-format -i

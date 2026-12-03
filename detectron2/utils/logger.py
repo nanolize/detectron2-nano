@@ -1,4 +1,3 @@
-# Copyright (c) Facebook, Inc. and its affiliates.
 import atexit
 import functools
 import logging
@@ -16,30 +15,28 @@ __all__ = ["setup_logger", "log_first_n", "log_every_n", "log_every_n_seconds"]
 
 D2_LOG_BUFFER_SIZE_KEY: str = "D2_LOG_BUFFER_SIZE"
 
-DEFAULT_LOG_BUFFER_SIZE: int = 1024 * 1024  # 1MB
+DEFAULT_LOG_BUFFER_SIZE: int = 1024 * 1024  # bytes
 
 
 class _ColorfulFormatter(logging.Formatter):
     def __init__(self, *args, **kwargs):
         self._root_name = kwargs.pop("root_name") + "."
-        self._abbrev_name = kwargs.pop("abbrev_name", "")
-        if len(self._abbrev_name):
-            self._abbrev_name = self._abbrev_name + "."
-        super(_ColorfulFormatter, self).__init__(*args, **kwargs)
+        abbrev = kwargs.pop("abbrev_name", "")
+        self._abbrev_name = abbrev + "." if abbrev else abbrev
+        super().__init__(*args, **kwargs)
 
     def formatMessage(self, record):
         record.name = record.name.replace(self._root_name, self._abbrev_name)
-        log = super(_ColorfulFormatter, self).formatMessage(record)
+        log = super().formatMessage(record)
         if record.levelno == logging.WARNING:
-            prefix = colored("WARNING", "red", attrs=["blink"])
-        elif record.levelno == logging.ERROR or record.levelno == logging.CRITICAL:
-            prefix = colored("ERROR", "red", attrs=["blink", "underline"])
-        else:
-            return log
-        return prefix + " " + log
+            return colored("WARNING", "red", attrs=["blink"]) + " " + log
+        if record.levelno in (logging.ERROR, logging.CRITICAL):
+            return colored("ERROR", "red", attrs=["blink", "underline"]) + " " + log
+        return log
 
 
-@functools.lru_cache()  # so that calling setup_logger multiple times won't add many handlers
+# Cached so that repeated calls with the same arguments do not add handlers again.
+@functools.lru_cache()
 def setup_logger(
     output=None,
     distributed_rank=0,
@@ -51,23 +48,10 @@ def setup_logger(
     configure_stdout: bool = True
 ):
     """
-    Initialize the detectron2 logger and set its verbosity level to "DEBUG".
-
-    Args:
-        output (str): a file name or a directory to save log. If None, will not save log file.
-            If ends with ".txt" or ".log", assumed to be a file name.
-            Otherwise, logs will be saved to `output/log.txt`.
-        name (str): the root module name of this logger
-        abbrev_name (str): an abbreviation of the module, to avoid long names in logs.
-            Set to "" to not log the root module in logs.
-            By default, will abbreviate "detectron2" to "d2" and leave other
-            modules unchanged.
-        enable_propagation (bool): whether to propagate logs to the parent logger.
-        configure_stdout (bool): whether to configure logging to stdout.
-
-
-    Returns:
-        logging.Logger: a logger
+    Sets the logger `name` to DEBUG. Rank 0 logs to stdout; every rank logs to `output` if
+    given: that file if it ends with .txt or .log, else `output/log.txt` (plus `.rank{N}`
+    on rank N > 0). `abbrev_name` replaces the root name in the colored stdout lines
+    ("d2" for detectron2 by default).
     """
     logger = logging.getLogger(name)
     logger.setLevel(logging.DEBUG)
@@ -76,48 +60,41 @@ def setup_logger(
     if abbrev_name is None:
         abbrev_name = "d2" if name == "detectron2" else name
 
+    datefmt = "%m/%d %H:%M:%S"
     plain_formatter = logging.Formatter(
-        "[%(asctime)s] %(name)s %(levelname)s: %(message)s", datefmt="%m/%d %H:%M:%S"
+        "[%(asctime)s] %(name)s %(levelname)s: %(message)s", datefmt=datefmt
     )
-    # stdout logging: master only
+
+    def add_handler(stream, formatter):
+        handler = logging.StreamHandler(stream)
+        handler.setLevel(logging.DEBUG)
+        handler.setFormatter(formatter)
+        logger.addHandler(handler)
+
     if configure_stdout and distributed_rank == 0:
-        ch = logging.StreamHandler(stream=sys.stdout)
-        ch.setLevel(logging.DEBUG)
+        formatter = plain_formatter
         if color:
             formatter = _ColorfulFormatter(
                 colored("[%(asctime)s %(name)s]: ", "green") + "%(message)s",
-                datefmt="%m/%d %H:%M:%S",
+                datefmt=datefmt,
                 root_name=name,
                 abbrev_name=str(abbrev_name),
             )
-        else:
-            formatter = plain_formatter
-        ch.setFormatter(formatter)
-        logger.addHandler(ch)
+        add_handler(sys.stdout, formatter)
 
-    # file logging: all workers
     if output is not None:
-        if output.endswith(".txt") or output.endswith(".log"):
-            filename = output
-        else:
-            filename = os.path.join(output, "log.txt")
+        filename = output if output.endswith((".txt", ".log")) else os.path.join(output, "log.txt")
         if distributed_rank > 0:
-            filename = filename + ".rank{}".format(distributed_rank)
+            filename += ".rank{}".format(distributed_rank)
         PathManager.mkdirs(os.path.dirname(filename))
-
-        fh = logging.StreamHandler(_cached_log_stream(filename))
-        fh.setLevel(logging.DEBUG)
-        fh.setFormatter(plain_formatter)
-        logger.addHandler(fh)
+        add_handler(_cached_log_stream(filename), plain_formatter)
 
     return logger
 
 
-# cache the opened file object, so that different calls to `setup_logger`
-# with the same file name can safely write to the same file.
+# One stream per file name, so that several loggers can write to the same file.
 @functools.lru_cache(maxsize=None)
 def _cached_log_stream(filename):
-    # use 1K buffer if writing to cloud storage
     io = PathManager.open(filename, "a", buffering=_get_log_stream_buffer_size(filename))
     atexit.register(io.close)
     return io
@@ -125,27 +102,13 @@ def _cached_log_stream(filename):
 
 def _get_log_stream_buffer_size(filename: str) -> int:
     if "://" not in filename:
-        # Local file, no extra caching is necessary
         return -1
-    # Remote file requires a larger cache to avoid many small writes.
-    if D2_LOG_BUFFER_SIZE_KEY in os.environ:
-        return int(os.environ[D2_LOG_BUFFER_SIZE_KEY])
-    return DEFAULT_LOG_BUFFER_SIZE
-
-
-"""
-Below are some other convenient logging methods.
-They are mainly adopted from
-https://github.com/abseil/abseil-py/blob/master/absl/logging/__init__.py
-"""
+    # Remote files get a large buffer to avoid many small writes.
+    return int(os.environ.get(D2_LOG_BUFFER_SIZE_KEY, DEFAULT_LOG_BUFFER_SIZE))
 
 
 def _find_caller():
-    """
-    Returns:
-        str: module name of the caller
-        tuple: a hashable key to be used to identify different callers
-    """
+    """The module name and a hashable key of the first call site outside this file."""
     frame = sys._getframe(2)
     while frame:
         code = frame.f_code
@@ -163,33 +126,15 @@ _LOG_TIMER = {}
 
 def log_first_n(lvl, msg, n=1, *, name=None, key="caller"):
     """
-    Log only for the first n times.
-
-    Args:
-        lvl (int): the logging level
-        msg (str):
-        n (int):
-        name (str): name of the logger to use. Will use the caller's module by default.
-        key (str or tuple[str]): the string(s) can be one of "caller" or
-            "message", which defines how to identify duplicated logs.
-            For example, if called with `n=1, key="caller"`, this function
-            will only log the first call from the same caller, regardless of
-            the message content.
-            If called with `n=1, key="message"`, this function will log the
-            same content only once, even if they are called from different places.
-            If called with `n=1, key=("caller", "message")`, this function
-            will not log only if the same caller has logged the same message before.
+    Logs only the first n times. `key` ("caller", "message" or a tuple of both) says what
+    makes a log a repetition: the call site, the message, or both.
     """
     if isinstance(key, str):
         key = (key,)
     assert len(key) > 0
 
     caller_module, caller_key = _find_caller()
-    hash_key = ()
-    if "caller" in key:
-        hash_key = hash_key + caller_key
-    if "message" in key:
-        hash_key = hash_key + (msg,)
+    hash_key = (caller_key if "caller" in key else ()) + ((msg,) if "message" in key else ())
 
     _LOG_COUNTER[hash_key] += 1
     if _LOG_COUNTER[hash_key] <= n:
@@ -197,15 +142,7 @@ def log_first_n(lvl, msg, n=1, *, name=None, key="caller"):
 
 
 def log_every_n(lvl, msg, n=1, *, name=None):
-    """
-    Log once per n times.
-
-    Args:
-        lvl (int): the logging level
-        msg (str):
-        n (int):
-        name (str): name of the logger to use. Will use the caller's module by default.
-    """
+    """Logs the 1st, (n+1)th, (2n+1)th ... call of a call site."""
     caller_module, key = _find_caller()
     _LOG_COUNTER[key] += 1
     if n == 1 or _LOG_COUNTER[key] % n == 1:
@@ -213,36 +150,18 @@ def log_every_n(lvl, msg, n=1, *, name=None):
 
 
 def log_every_n_seconds(lvl, msg, n=1, *, name=None):
-    """
-    Log no more than once per n seconds.
-
-    Args:
-        lvl (int): the logging level
-        msg (str):
-        n (int):
-        name (str): name of the logger to use. Will use the caller's module by default.
-    """
+    """Logs at most once per n seconds for a call site."""
     caller_module, key = _find_caller()
-    last_logged = _LOG_TIMER.get(key, None)
-    current_time = time.time()
-    if last_logged is None or current_time - last_logged >= n:
+    now = time.time()
+    if key not in _LOG_TIMER or now - _LOG_TIMER[key] >= n:
         logging.getLogger(name or caller_module).log(lvl, msg)
-        _LOG_TIMER[key] = current_time
+        _LOG_TIMER[key] = now
 
 
 def create_small_table(small_dict):
-    """
-    Create a small table using the keys of small_dict as headers. This is only
-    suitable for small dictionaries.
-
-    Args:
-        small_dict (dict): a result dictionary of only a few items.
-
-    Returns:
-        str: the table as a string.
-    """
+    """One-row pipe table with the dict's keys as headers."""
     keys, values = tuple(zip(*small_dict.items()))
-    table = tabulate(
+    return tabulate(
         [values],
         headers=keys,
         tablefmt="pipe",
@@ -250,12 +169,7 @@ def create_small_table(small_dict):
         stralign="center",
         numalign="center",
     )
-    return table
 
 
 def _log_api_usage(identifier: str):
-    """
-    Internal function used to log the usage of different detectron2 components
-    inside facebook's infra.
-    """
     torch._C._log_api_usage_once("detectron2." + identifier)

@@ -1,4 +1,3 @@
-# Copyright (c) Facebook, Inc. and its affiliates.
 import importlib
 import importlib.util
 import logging
@@ -13,32 +12,20 @@ __all__ = ["seed_all_rng"]
 
 
 TORCH_VERSION = tuple(int(x) for x in torch.__version__.split(".")[:2])
-"""
-PyTorch version as a tuple of 2 ints. Useful for comparison.
-"""
 
-
-DOC_BUILDING = os.getenv("_DOC_BUILDING", False)  # set in docs/conf.py
-"""
-Whether we're building documentation.
-"""
+# Set by docs/conf.py while the documentation is built.
+DOC_BUILDING = os.getenv("_DOC_BUILDING", False)
 
 
 def seed_all_rng(seed=None):
-    """
-    Set the random seed for the RNG in torch, numpy and python.
-
-    Args:
-        seed (int): if None, will use a strong random seed.
-    """
+    """Seeds torch, numpy and python; None generates a strong random seed."""
     if seed is None:
         seed = (
             os.getpid()
             + int(datetime.now().strftime("%S%f"))
             + int.from_bytes(os.urandom(2), "big")
         )
-        logger = logging.getLogger(__name__)
-        logger.info("Using a generated random seed {}".format(seed))
+        logging.getLogger(__name__).info("Using a generated random seed {}".format(seed))
     np.random.seed(seed)
     torch.manual_seed(seed)
     random.seed(seed)
@@ -46,7 +33,6 @@ def seed_all_rng(seed=None):
     os.environ["PYTHONHASHSEED"] = str(seed)
 
 
-# from https://stackoverflow.com/questions/67631/how-to-import-a-module-given-the-full-path
 def _import_file(module_name, file_path, make_importable=False):
     spec = importlib.util.spec_from_file_location(module_name, file_path)
     module = importlib.util.module_from_spec(spec)
@@ -57,17 +43,10 @@ def _import_file(module_name, file_path, make_importable=False):
 
 
 def _configure_libraries():
-    """
-    Configurations for some libraries.
-    """
-    # An environment option to disable `import cv2` globally,
-    # in case it leads to negative performance impact
-    disable_cv2 = int(os.environ.get("DETECTRON2_DISABLE_CV2", False))
-    if disable_cv2:
+    if int(os.environ.get("DETECTRON2_DISABLE_CV2", False)):
         sys.modules["cv2"] = None
     else:
-        # Disable opencl in opencv since its interaction with cuda often has negative effects
-        # This envvar is supported after OpenCV 3.4.0
+        # OpenCL in OpenCV interacts badly with CUDA.
         os.environ["OPENCV_OPENCL_RUNTIME"] = "disabled"
         try:
             import cv2
@@ -75,9 +54,7 @@ def _configure_libraries():
             if int(cv2.__version__.split(".")[0]) >= 3:
                 cv2.ocl.setUseOpenCL(False)
         except ModuleNotFoundError:
-            # Other types of ImportError, if happened, should not be ignored.
-            # Because a failed opencv import could mess up address space
-            # https://github.com/skvark/opencv-python/issues/381
+            # Any other ImportError of cv2 must surface: a failed import can corrupt the process.
             pass
 
     def get_version(module, digit=2):
@@ -96,10 +73,9 @@ _ENV_SETUP_DONE = False
 
 
 def setup_environment():
-    """Perform environment setup work. The default setup is a no-op, but this
-    function allows the user to specify a Python source file or a module in
-    the $DETECTRON2_ENV_MODULE environment variable, that performs
-    custom setup work that may be necessary to their computing environment.
+    """
+    Once per process: configures libraries, then runs the setup that $DETECTRON2_ENV_MODULE
+    (a module name or a .py file) provides.
     """
     global _ENV_SETUP_DONE
     if _ENV_SETUP_DONE:
@@ -109,24 +85,16 @@ def setup_environment():
     _configure_libraries()
 
     custom_module_path = os.environ.get("DETECTRON2_ENV_MODULE")
-
     if custom_module_path:
         setup_custom_environment(custom_module_path)
-    else:
-        # The default setup is a no-op
-        pass
 
 
 def setup_custom_environment(custom_module):
-    """
-    Load custom environment setup by importing a Python source file or a
-    module, and run the setup function.
-    """
     if custom_module.endswith(".py"):
         module = _import_file("detectron2.utils.env.custom_module", custom_module)
     else:
         module = importlib.import_module(custom_module)
-    assert hasattr(module, "setup_environment") and callable(module.setup_environment), (
+    assert callable(getattr(module, "setup_environment", None)), (
         "Custom environment module defined in {} does not have the "
         "required callable attribute 'setup_environment'."
     ).format(custom_module)
@@ -135,17 +103,14 @@ def setup_custom_environment(custom_module):
 
 def fixup_module_metadata(module_name, namespace, keys=None):
     """
-    Fix the __qualname__ of module members to be their exported api name, so
-    when they are referenced in docs, sphinx can find them. Reference:
-    https://github.com/python-trio/trio/blob/6754c74eacfad9cc5c92d5c24727a2f3b620624e/trio/_util.py#L216-L241
+    While docs are built only: rewrites __module__ and __qualname__ of the public members
+    of `namespace` to their exported names, for sphinx.
     """
     if not DOC_BUILDING:
         return
     seen_ids = set()
 
     def fix_one(qualname, name, obj):
-        # avoid infinite recursion (relevant when using
-        # typing.Generic, for example)
         if id(obj) in seen_ids:
             return
         seen_ids.add(id(obj))
@@ -153,9 +118,7 @@ def fixup_module_metadata(module_name, namespace, keys=None):
         mod = getattr(obj, "__module__", None)
         if mod is not None and (mod.startswith(module_name) or mod.startswith("fvcore.")):
             obj.__module__ = module_name
-            # Modules, unlike everything else in Python, put fully-qualitied
-            # names into their __name__ attribute. We check for "." to avoid
-            # rewriting these.
+            # Modules keep dotted names in __name__; those are left alone.
             if hasattr(obj, "__name__") and "." not in obj.__name__:
                 obj.__name__ = name
                 obj.__qualname__ = qualname
@@ -163,9 +126,6 @@ def fixup_module_metadata(module_name, namespace, keys=None):
                 for attr_name, attr_value in obj.__dict__.items():
                     fix_one(objname + "." + attr_name, attr_name, attr_value)
 
-    if keys is None:
-        keys = namespace.keys()
-    for objname in keys:
+    for objname in namespace.keys() if keys is None else keys:
         if not objname.startswith("_"):
-            obj = namespace[objname]
-            fix_one(objname, objname, obj)
+            fix_one(objname, objname, namespace[objname])

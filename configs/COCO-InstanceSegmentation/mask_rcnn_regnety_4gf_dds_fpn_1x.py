@@ -4,13 +4,10 @@ from ..common.data.coco import dataloader
 from ..common.models.mask_rcnn_fpn import model
 from ..common.train import train
 
-from detectron2.config import LazyCall as L
-from detectron2.modeling.backbone import RegNet
-from detectron2.modeling.backbone.regnet import SimpleStem, ResBottleneckBlock
+from detectron2.config.lazy import LazyCall as L
+from detectron2.modeling.backbone.regnet import RegNet, SimpleStem, ResBottleneckBlock
 
-
-# Replace default ResNet with RegNetY-4GF from the DDS paper. Config source:
-# https://github.com/facebookresearch/pycls/blob/2c152a6e5d913e898cca4f0a758f41e6b976714d/configs/dds_baselines/regnety/RegNetY-4.0GF_dds_8gpu.yaml#L4-L10  # noqa
+# RegNetY-4GF of the DDS paper, as in pycls configs/dds_baselines/regnety/RegNetY-4.0GF_dds_8gpu.yaml
 model.backbone.bottom_up = L(RegNet)(
     stem_class=SimpleStem,
     stem_width=32,
@@ -31,5 +28,5 @@ optimizer.weight_decay = 5e-5
 train.init_checkpoint = (
     "https://dl.fbaipublicfiles.com/pycls/dds_baselines/160906838/RegNetY-4.0GF_dds_8gpu.pyth"
 )
-# RegNets benefit from enabling cudnn benchmark mode
+# RegNets are faster with the cudnn benchmark mode.
 train.cudnn_benchmark = True

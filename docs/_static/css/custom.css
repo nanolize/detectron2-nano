@@ -1,11 +1,5 @@
-/*
- * Copyright (c) Facebook, Inc. and its affiliates.
- * some extra css to make markdown look similar between github/sphinx
- */
+/* Makes markdown pages, install.md above all, look the way they do on github. */
 
-/*
- * Below is for install.md:
- */
 .rst-content code {
   white-space: pre;
   border: 0px;
@@ -15,13 +9,9 @@
   border: 1px solid #e1e4e5;
 }
 
-.rst-content th p {
-  /* otherwise will be default 24px for regular paragraph */
-  margin-bottom: 0px;
-}
-
+/* instead of the 24px of a regular paragraph */
+.rst-content th p,
 .rst-content .line-block {
-  /* otherwise will be 24px */
   margin-bottom: 0px;
 }
 

@@ -1,16 +1,8 @@
-from .mask_rcnn_R_50_FPN_100ep_LSJ import (
-    dataloader,
-    lr_multiplier,
-    model,
-    optimizer,
-    train,
-)
-from detectron2.config import LazyCall as L
-from detectron2.modeling.backbone import RegNet
-from detectron2.modeling.backbone.regnet import SimpleStem, ResBottleneckBlock
+from .mask_rcnn_R_50_FPN_100ep_LSJ import dataloader, lr_multiplier, model, optimizer, train
+from detectron2.config.lazy import LazyCall as L
+from detectron2.modeling.backbone.regnet import RegNet, SimpleStem, ResBottleneckBlock
 
-# Config source:
-# https://github.com/facebookresearch/detectron2/blob/main/configs/COCO-InstanceSegmentation/mask_rcnn_regnety_4gf_dds_fpn_1x.py  # noqa
+# The backbone of COCO-InstanceSegmentation/mask_rcnn_regnety_4gf_dds_fpn_1x.py
 model.backbone.bottom_up = L(RegNet)(
     stem_class=SimpleStem,
     stem_width=32,
@@ -26,5 +18,5 @@ model.backbone.bottom_up = L(RegNet)(
 )
 model.pixel_std = [57.375, 57.120, 58.395]
 
-# RegNets benefit from enabling cudnn benchmark mode
+# RegNets are faster with the cudnn benchmark mode.
 train.cudnn_benchmark = True

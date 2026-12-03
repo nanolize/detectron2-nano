@@ -4,14 +4,17 @@ import fvcore.nn.weight_init as weight_init
 import torch
 import torch.nn as nn
 
-from detectron2.layers import CNNBlockBase, Conv2d, get_norm
-from detectron2.modeling.backbone.fpn import _assert_strides_are_log2_contiguous
+from detectron2.layers.batch_norm import get_norm
+from detectron2.layers.blocks import CNNBlockBase
+from detectron2.layers.wrappers import Conv2d
 
 from .backbone import Backbone
+from .fpn import _assert_strides_are_log2_contiguous, _set_pyramid_outputs
 from .utils import (
     PatchEmbed,
     add_decomposed_rel_pos,
     get_abs_pos,
+    init_transformer_weights,
     window_partition,
     window_unpartition,
 )
@@ -23,8 +26,6 @@ __all__ = ["ViT", "SimpleFeaturePyramid", "get_vit_lr_decay_rate"]
 
 
 class Attention(nn.Module):
-    """Multi-head Attention block with relative position embeddings."""
-
     def __init__(
         self,
         dim,
@@ -34,16 +35,7 @@ class Attention(nn.Module):
         rel_pos_zero_init=True,
         input_size=None,
     ):
-        """
-        Args:
-            dim (int): Number of input channels.
-            num_heads (int): Number of attention heads.
-            qkv_bias (bool:  If True, add a learnable bias to query, key, value.
-            rel_pos (bool): If True, add relative positional embeddings to the attention map.
-            rel_pos_zero_init (bool): If True, zero initialize relative positional parameters.
-            input_size (int or None): Input resolution for calculating the relative positional
-                parameter size.
-        """
+        """input_size (h, w) sizes the relative position parameters."""
         super().__init__()
         self.num_heads = num_heads
         head_dim = dim // num_heads
@@ -53,39 +45,30 @@ class Attention(nn.Module):
         self.proj = nn.Linear(dim, dim)
 
         self.use_rel_pos = use_rel_pos
-        if self.use_rel_pos:
-            # initialize relative positional embeddings
+        if use_rel_pos:
             self.rel_pos_h = nn.Parameter(torch.zeros(2 * input_size[0] - 1, head_dim))
             self.rel_pos_w = nn.Parameter(torch.zeros(2 * input_size[1] - 1, head_dim))
-
             if not rel_pos_zero_init:
                 nn.init.trunc_normal_(self.rel_pos_h, std=0.02)
                 nn.init.trunc_normal_(self.rel_pos_w, std=0.02)
 
     def forward(self, x):
         B, H, W, _ = x.shape
-        # qkv with shape (3, B, nHead, H * W, C)
-        qkv = self.qkv(x).reshape(B, H * W, 3, self.num_heads, -1).permute(2, 0, 3, 1, 4)
-        # q, k, v with shape (B * nHead, H * W, C)
-        q, k, v = qkv.reshape(3, B * self.num_heads, H * W, -1).unbind(0)
+        heads = self.num_heads
+        qkv = self.qkv(x).reshape(B, H * W, 3, heads, -1).permute(2, 0, 3, 1, 4)
+        q, k, v = qkv.reshape(3, B * heads, H * W, -1).unbind(0)
 
         attn = (q * self.scale) @ k.transpose(-2, -1)
-
         if self.use_rel_pos:
             attn = add_decomposed_rel_pos(attn, q, self.rel_pos_h, self.rel_pos_w, (H, W), (H, W))
-
         attn = attn.softmax(dim=-1)
-        x = (attn @ v).view(B, self.num_heads, H, W, -1).permute(0, 2, 3, 1, 4).reshape(B, H, W, -1)
-        x = self.proj(x)
-
-        return x
+        x = (attn @ v).view(B, heads, H, W, -1).permute(0, 2, 3, 1, 4).reshape(B, H, W, -1)
+        return self.proj(x)
 
 
 class ResBottleneckBlock(CNNBlockBase):
-    """
-    The standard bottleneck residual block without the last activation layer.
-    It contains 3 conv layers with kernels 1x1, 3x3, 1x1.
-    """
+    """A conv bottleneck without downsampling whose branch starts out as zero (the last
+    norm is zero-initialized), so that adding it to a pretrained ViT changes nothing at first."""
 
     def __init__(
         self,
@@ -95,29 +78,13 @@ class ResBottleneckBlock(CNNBlockBase):
         norm="LN",
         act_layer=nn.GELU,
     ):
-        """
-        Args:
-            in_channels (int): Number of input channels.
-            out_channels (int): Number of output channels.
-            bottleneck_channels (int): number of output channels for the 3x3
-                "bottleneck" conv layers.
-            norm (str or callable): normalization for all conv layers.
-                See :func:`layers.get_norm` for supported format.
-            act_layer (callable): activation for all conv layers.
-        """
         super().__init__(in_channels, out_channels, 1)
 
         self.conv1 = Conv2d(in_channels, bottleneck_channels, 1, bias=False)
         self.norm1 = get_norm(norm, bottleneck_channels)
         self.act1 = act_layer()
 
-        self.conv2 = Conv2d(
-            bottleneck_channels,
-            bottleneck_channels,
-            3,
-            padding=1,
-            bias=False,
-        )
+        self.conv2 = Conv2d(bottleneck_channels, bottleneck_channels, 3, padding=1, bias=False)
         self.norm2 = get_norm(norm, bottleneck_channels)
         self.act2 = act_layer()
 
@@ -126,25 +93,18 @@ class ResBottleneckBlock(CNNBlockBase):
 
         for layer in [self.conv1, self.conv2, self.conv3]:
             weight_init.c2_msra_fill(layer)
-        for layer in [self.norm1, self.norm2]:
-            layer.weight.data.fill_(1.0)
+        for layer, weight in [(self.norm1, 1.0), (self.norm2, 1.0), (self.norm3, 0.0)]:
+            layer.weight.data.fill_(weight)
             layer.bias.data.zero_()
-        # zero init last norm layer.
-        self.norm3.weight.data.zero_()
-        self.norm3.bias.data.zero_()
 
     def forward(self, x):
         out = x
         for layer in self.children():
             out = layer(out)
-
-        out = x + out
-        return out
+        return x + out
 
 
 class Block(nn.Module):
-    """Transformer blocks with support of window attention and residual propagation blocks"""
-
     def __init__(
         self,
         dim,
@@ -160,23 +120,8 @@ class Block(nn.Module):
         use_residual_block=False,
         input_size=None,
     ):
-        """
-        Args:
-            dim (int): Number of input channels.
-            num_heads (int): Number of attention heads in each ViT block.
-            mlp_ratio (float): Ratio of mlp hidden dim to embedding dim.
-            qkv_bias (bool): If True, add a learnable bias to query, key, value.
-            drop_path (float): Stochastic depth rate.
-            norm_layer (nn.Module): Normalization layer.
-            act_layer (nn.Module): Activation layer.
-            use_rel_pos (bool): If True, add relative positional embeddings to the attention map.
-            rel_pos_zero_init (bool): If True, zero initialize relative positional parameters.
-            window_size (int): Window size for window attention blocks. If it equals 0, then not
-                use window attention.
-            use_residual_block (bool): If True, use a residual block after the MLP block.
-            input_size (int or None): Input resolution for calculating the relative positional
-                parameter size.
-        """
+        """window_size 0 means global attention; use_residual_block appends a conv
+        bottleneck for propagation between windows."""
         super().__init__()
         self.norm1 = norm_layer(dim)
         self.attn = Attention(
@@ -198,7 +143,6 @@ class Block(nn.Module):
 
         self.use_residual_block = use_residual_block
         if use_residual_block:
-            # Use a residual block with bottleneck channel as dim // 2
             self.residual = ResBottleneckBlock(
                 in_channels=dim,
                 out_channels=dim,
@@ -210,31 +154,24 @@ class Block(nn.Module):
     def forward(self, x):
         shortcut = x
         x = self.norm1(x)
-        # Window partition
         if self.window_size > 0:
-            H, W = x.shape[1], x.shape[2]
+            hw = x.shape[1], x.shape[2]
             x, pad_hw = window_partition(x, self.window_size)
-
-        x = self.attn(x)
-        # Reverse window partition
-        if self.window_size > 0:
-            x = window_unpartition(x, self.window_size, pad_hw, (H, W))
+            x = window_unpartition(self.attn(x), self.window_size, pad_hw, hw)
+        else:
+            x = self.attn(x)
 
         x = shortcut + self.drop_path(x)
         x = x + self.drop_path(self.mlp(self.norm2(x)))
 
         if self.use_residual_block:
             x = self.residual(x.permute(0, 3, 1, 2)).permute(0, 2, 3, 1)
-
         return x
 
 
 class ViT(Backbone):
-    """
-    This module implements Vision Transformer (ViT) backbone in :paper:`vitdet`.
-    "Exploring Plain Vision Transformer Backbones for Object Detection",
-    https://arxiv.org/abs/2203.16527
-    """
+    """The plain ViT backbone of ViTDet (https://arxiv.org/abs/2203.16527); its one output
+    has stride patch_size."""
 
     def __init__(
         self,
@@ -260,30 +197,10 @@ class ViT(Backbone):
         pretrain_use_cls_token=True,
         out_feature="last_feat",
     ):
-        """
-        Args:
-            img_size (int): Input image size.
-            patch_size (int): Patch size.
-            in_chans (int): Number of input image channels.
-            embed_dim (int): Patch embedding dimension.
-            depth (int): Depth of ViT.
-            num_heads (int): Number of attention heads in each ViT block.
-            mlp_ratio (float): Ratio of mlp hidden dim to embedding dim.
-            qkv_bias (bool): If True, add a learnable bias to query, key, value.
-            drop_path_rate (float): Stochastic depth rate.
-            norm_layer (nn.Module): Normalization layer.
-            act_layer (nn.Module): Activation layer.
-            use_abs_pos (bool): If True, use absolute positional embeddings.
-            use_rel_pos (bool): If True, add relative positional embeddings to the attention map.
-            rel_pos_zero_init (bool): If True, zero initialize relative positional parameters.
-            window_size (int): Window size for window attention blocks.
-            window_block_indexes (list): Indexes for blocks using window attention.
-            residual_block_indexes (list): Indexes for blocks using conv propagation.
-            use_act_checkpoint (bool): If True, use activation checkpointing.
-            pretrain_img_size (int): input image size for pretraining models.
-            pretrain_use_cls_token (bool): If True, pretrainig models use class token.
-            out_feature (str): name of the feature from the last block.
-        """
+        """window_block_indexes: the blocks that attend within windows of window_size.
+        residual_block_indexes: the blocks followed by a conv bottleneck.
+        pretrain_img_size, pretrain_use_cls_token: what the pretrained position embedding
+        was made for. drop_path_rate grows linearly over the blocks up to this value."""
         super().__init__()
         self.pretrain_use_cls_token = pretrain_use_cls_token
 
@@ -294,15 +211,11 @@ class ViT(Backbone):
             embed_dim=embed_dim,
         )
 
+        self.pos_embed = None
         if use_abs_pos:
-            # Initialize absolute positional embedding with pretrain image size.
-            num_patches = (pretrain_img_size // patch_size) * (pretrain_img_size // patch_size)
-            num_positions = (num_patches + 1) if pretrain_use_cls_token else num_patches
+            num_positions = (pretrain_img_size // patch_size) ** 2 + bool(pretrain_use_cls_token)
             self.pos_embed = nn.Parameter(torch.zeros(1, num_positions, embed_dim))
-        else:
-            self.pos_embed = None
 
-        # stochastic depth decay rule
         dpr = [x.item() for x in torch.linspace(0, drop_path_rate, depth)]
 
         self.blocks = nn.ModuleList()
@@ -322,7 +235,6 @@ class ViT(Backbone):
                 input_size=(img_size // patch_size, img_size // patch_size),
             )
             if use_act_checkpoint:
-                # TODO: use torch.utils.checkpoint
                 from fairscale.nn.checkpoint import checkpoint_wrapper
 
                 block = checkpoint_wrapper(block)
@@ -335,16 +247,7 @@ class ViT(Backbone):
         if self.pos_embed is not None:
             nn.init.trunc_normal_(self.pos_embed, std=0.02)
 
-        self.apply(self._init_weights)
-
-    def _init_weights(self, m):
-        if isinstance(m, nn.Linear):
-            nn.init.trunc_normal_(m.weight, std=0.02)
-            if isinstance(m, nn.Linear) and m.bias is not None:
-                nn.init.constant_(m.bias, 0)
-        elif isinstance(m, nn.LayerNorm):
-            nn.init.constant_(m.bias, 0)
-            nn.init.constant_(m.weight, 1.0)
+        self.apply(init_transformer_weights)
 
     def forward(self, x):
         x = self.patch_embed(x)
@@ -356,15 +259,12 @@ class ViT(Backbone):
         for blk in self.blocks:
             x = blk(x)
 
-        outputs = {self._out_features[0]: x.permute(0, 3, 1, 2)}
-        return outputs
+        return {self._out_features[0]: x.permute(0, 3, 1, 2)}
 
 
 class SimpleFeaturePyramid(Backbone):
-    """
-    This module implements SimpleFeaturePyramid in :paper:`vitdet`.
-    It creates pyramid features built on top of the input feature map.
-    """
+    """The simple feature pyramid of ViTDet: every level is made from the one feature map
+    in_feature of net, rescaled by its scale factor; the outputs are named like FPN's."""
 
     def __init__(
         self,
@@ -376,26 +276,8 @@ class SimpleFeaturePyramid(Backbone):
         norm="LN",
         square_pad=0,
     ):
-        """
-        Args:
-            net (Backbone): module representing the subnetwork backbone.
-                Must be a subclass of :class:`Backbone`.
-            in_feature (str): names of the input feature maps coming
-                from the net.
-            out_channels (int): number of channels in the output feature maps.
-            scale_factors (list[float]): list of scaling factors to upsample or downsample
-                the input features for creating pyramid features.
-            top_block (nn.Module or None): if provided, an extra operation will
-                be performed on the output of the last (smallest resolution)
-                pyramid output, and the result will extend the result list. The top_block
-                further downsamples the feature map. It must have an attribute
-                "num_levels", meaning the number of extra pyramid levels added by
-                this block, and "in_feature", which is a string representing
-                its input feature (e.g., p5).
-            norm (str): the normalization to use.
-            square_pad (int): If > 0, require input images to be padded to specific square size.
-        """
-        super(SimpleFeaturePyramid, self).__init__()
+        """scale_factors: 4.0, 2.0, 1.0 or 0.5 each, finest first. top_block: as for FPN."""
+        super().__init__()
         assert isinstance(net, Backbone)
 
         self.scale_factors = scale_factors
@@ -407,7 +289,7 @@ class SimpleFeaturePyramid(Backbone):
         dim = input_shapes[in_feature].channels
         self.stages = []
         use_bias = norm == ""
-        for idx, scale in enumerate(scale_factors):
+        for stride, scale in zip(strides, scale_factors):
             out_dim = dim
             if scale == 4.0:
                 layers = [
@@ -427,44 +309,31 @@ class SimpleFeaturePyramid(Backbone):
             else:
                 raise NotImplementedError(f"scale_factor={scale} is not supported yet.")
 
-            layers.extend(
-                [
-                    Conv2d(
-                        out_dim,
-                        out_channels,
-                        kernel_size=1,
-                        bias=use_bias,
-                        norm=get_norm(norm, out_channels),
-                    ),
-                    Conv2d(
-                        out_channels,
-                        out_channels,
-                        kernel_size=3,
-                        padding=1,
-                        bias=use_bias,
-                        norm=get_norm(norm, out_channels),
-                    ),
-                ]
-            )
+            layers += [
+                Conv2d(
+                    out_dim,
+                    out_channels,
+                    kernel_size=1,
+                    bias=use_bias,
+                    norm=get_norm(norm, out_channels),
+                ),
+                Conv2d(
+                    out_channels,
+                    out_channels,
+                    kernel_size=3,
+                    padding=1,
+                    bias=use_bias,
+                    norm=get_norm(norm, out_channels),
+                ),
+            ]
             layers = nn.Sequential(*layers)
-
-            stage = int(math.log2(strides[idx]))
-            self.add_module(f"simfp_{stage}", layers)
+            self.add_module(f"simfp_{int(math.log2(stride))}", layers)
             self.stages.append(layers)
 
         self.net = net
         self.in_feature = in_feature
         self.top_block = top_block
-        # Return feature names are "p<stage>", like ["p2", "p3", ..., "p6"]
-        self._out_feature_strides = {"p{}".format(int(math.log2(s))): s for s in strides}
-        # top block output feature maps.
-        if self.top_block is not None:
-            for s in range(stage, stage + self.top_block.num_levels):
-                self._out_feature_strides["p{}".format(s + 1)] = 2 ** (s + 1)
-
-        self._out_features = list(self._out_feature_strides.keys())
-        self._out_feature_channels = {k: out_channels for k in self._out_features}
-        self._size_divisibility = strides[-1]
+        _set_pyramid_outputs(self, strides, top_block, out_channels)
         self._square_pad = square_pad
 
     @property
@@ -475,50 +344,29 @@ class SimpleFeaturePyramid(Backbone):
         }
 
     def forward(self, x):
-        """
-        Args:
-            x: Tensor of shape (N,C,H,W). H, W must be a multiple of ``self.size_divisibility``.
-
-        Returns:
-            dict[str->Tensor]:
-                mapping from feature map name to pyramid feature map tensor
-                in high to low resolution order. Returned feature names follow the FPN
-                convention: "p<stage>", where stage has stride = 2 ** stage e.g.,
-                ["p2", "p3", ..., "p6"].
-        """
         bottom_up_features = self.net(x)
         features = bottom_up_features[self.in_feature]
-        results = []
+        results = [stage(features) for stage in self.stages]
 
-        for stage in self.stages:
-            results.append(stage(features))
-
-        if self.top_block is not None:
-            if self.top_block.in_feature in bottom_up_features:
-                top_block_in_feature = bottom_up_features[self.top_block.in_feature]
+        top_block = self.top_block
+        if top_block is not None:
+            if top_block.in_feature in bottom_up_features:
+                top_block_in_feature = bottom_up_features[top_block.in_feature]
             else:
-                top_block_in_feature = results[self._out_features.index(self.top_block.in_feature)]
-            results.extend(self.top_block(top_block_in_feature))
+                top_block_in_feature = results[self._out_features.index(top_block.in_feature)]
+            results.extend(top_block(top_block_in_feature))
         assert len(self._out_features) == len(results)
         return {f: res for f, res in zip(self._out_features, results)}
 
 
 def get_vit_lr_decay_rate(name, lr_decay_rate=1.0, num_layers=12):
-    """
-    Calculate lr decay rate for different ViT blocks.
-    Args:
-        name (string): parameter name.
-        lr_decay_rate (float): base lr decay rate.
-        num_layers (int): number of ViT blocks.
-
-    Returns:
-        lr decay rate for the given parameter.
-    """
+    """The layer-wise learning rate multiplier of parameter `name`: lr_decay_rate to the
+    power of its distance from the top, embeddings being layer 0 and block i layer i + 1;
+    anything else, the residual conv blocks included, gets 1."""
     layer_id = num_layers + 1
     if name.startswith("backbone"):
         if ".pos_embed" in name or ".patch_embed" in name:
             layer_id = 0
         elif ".blocks." in name and ".residual." not in name:
             layer_id = int(name[name.find(".blocks.") :].split(".")[2]) + 1
-
     return lr_decay_rate ** (num_layers + 1 - layer_id)

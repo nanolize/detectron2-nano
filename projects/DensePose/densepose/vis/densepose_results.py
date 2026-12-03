@@ -1,19 +1,22 @@
 # Copyright (c) Facebook, Inc. and its affiliates.
-
-# pyre-unsafe
 import logging
 import numpy as np
 from typing import List, Optional, Tuple
 import cv2
 import torch
 
-from densepose.structures import DensePoseDataRelative
+from densepose.structures.chart_result import DensePoseChartResult
+from densepose.structures.data_relative import DensePoseDataRelative
 
-from ..structures import DensePoseChartResult
 from .base import Boxes, Image, MatrixVisualizer
 
 
 class DensePoseResultsVisualizer:
+    """
+    Base of the visualizers of chart results. A subclass draws the uint8 array [3, H, W] of
+    the I, U and V values (U and V scaled to 0..255) of each result into a context.
+    """
+
     def visualize(
         self,
         image_bgr: Image,
@@ -30,8 +33,7 @@ class DensePoseResultsVisualizer:
                 (result.labels[None].type(torch.float32), result.uv * 255.0)
             ).type(torch.uint8)
             self.visualize_iuv_arr(context, iuv_array.cpu().numpy(), boxes_xywh[i])
-        image_bgr = self.context_to_image_bgr(context)
-        return image_bgr
+        return self.context_to_image_bgr(context)
 
     def create_visualization_context(self, image_bgr: Image):
         return image_bgr
@@ -63,16 +65,11 @@ class DensePoseMaskedColormapResultsVisualizer(DensePoseResultsVisualizer):
         self.data_extractor = data_extractor
         self.segm_extractor = segm_extractor
 
-    def context_to_image_bgr(self, context):
-        return context
-
     def visualize_iuv_arr(self, context, iuv_arr: np.ndarray, bbox_xywh) -> None:
         image_bgr = self.get_image_bgr_from_context(context)
         matrix = self.data_extractor(iuv_arr)
-        segm = self.segm_extractor(iuv_arr)
-        mask = np.zeros(matrix.shape, dtype=np.uint8)
-        mask[segm > 0] = 1
-        image_bgr = self.mask_visualizer.visualize(image_bgr, mask, matrix, bbox_xywh)
+        mask = (self.segm_extractor(iuv_arr) > 0).astype(np.uint8)
+        self.mask_visualizer.visualize(image_bgr, mask, matrix, bbox_xywh)
 
 
 def _extract_i_from_iuvarr(iuv_arr):
@@ -92,25 +89,17 @@ class DensePoseResultsMplContourVisualizer(DensePoseResultsVisualizer):
         self.levels = levels
         self.plot_args = kwargs
 
-    # pyrefly: ignore [bad-override]
     def create_visualization_context(self, image_bgr: Image):
         import matplotlib.pyplot as plt
         from matplotlib.backends.backend_agg import FigureCanvasAgg as FigureCanvas
 
-        context = {}
-        context["image_bgr"] = image_bgr
         dpi = 100
-        height_inches = float(image_bgr.shape[0]) / dpi
-        width_inches = float(image_bgr.shape[1]) / dpi
-        fig = plt.figure(figsize=(width_inches, height_inches), dpi=dpi)
+        height, width = image_bgr.shape[:2]
+        fig = plt.figure(figsize=(float(width) / dpi, float(height) / dpi), dpi=dpi)
         plt.axes([0, 0, 1, 1])
         plt.axis("off")
-        context["fig"] = fig
-        canvas = FigureCanvas(fig)
-        # pyrefly: ignore [unsupported-operation]
-        context["canvas"] = canvas
-        extent = (0, image_bgr.shape[1], image_bgr.shape[0], 0)
-        plt.imshow(image_bgr[:, :, ::-1], extent=extent)
+        context = {"image_bgr": image_bgr, "fig": fig, "canvas": FigureCanvas(fig)}
+        plt.imshow(image_bgr[:, :, ::-1], extent=(0, width, height, 0))
         return context
 
     def context_to_image_bgr(self, context):
@@ -118,57 +107,66 @@ class DensePoseResultsMplContourVisualizer(DensePoseResultsVisualizer):
         w, h = map(int, fig.get_size_inches() * fig.get_dpi())
         canvas = context["canvas"]
         canvas.draw()
-        image_1d = np.fromstring(canvas.tostring_rgb(), dtype="uint8")
-        image_rgb = image_1d.reshape(h, w, 3)
-        image_bgr = image_rgb[:, :, ::-1].copy()
-        return image_bgr
+        image_rgb = np.fromstring(canvas.tostring_rgb(), dtype="uint8").reshape(h, w, 3)
+        return image_rgb[:, :, ::-1].copy()
 
     def visualize_iuv_arr(self, context, iuv_arr: np.ndarray, bbox_xywh: Boxes) -> None:
         import matplotlib.pyplot as plt
 
-        u = _extract_u_from_iuvarr(iuv_arr).astype(float) / 255.0
-        v = _extract_v_from_iuvarr(iuv_arr).astype(float) / 255.0
-        extent = (
-            bbox_xywh[0],
-            bbox_xywh[0] + bbox_xywh[2],
-            bbox_xywh[1],
-            bbox_xywh[1] + bbox_xywh[3],
-        )
-        plt.contour(u, self.levels, extent=extent, **self.plot_args)
-        plt.contour(v, self.levels, extent=extent, **self.plot_args)
+        x, y, w, h = bbox_xywh[:4]
+        extent = (x, x + w, y, y + h)
+        for extractor in (_extract_u_from_iuvarr, _extract_v_from_iuvarr):
+            values = extractor(iuv_arr).astype(float) / 255.0
+            plt.contour(values, self.levels, extent=extent, **self.plot_args)
+
+
+# Marching squares: the cell edges (Left, Top, Bottom, Right) joined by each contour line of a
+# cell whose corner code is the key. Corner bits: 1 top left, 2 bottom left, 4 bottom right,
+# 8 top right.
+_CONTOUR_LINES = {
+    1: ["LT"],
+    2: ["LB"],
+    3: ["TB"],
+    4: ["BR"],
+    5: ["LB", "TR"],
+    6: ["LR"],
+    7: ["TR"],
+    8: ["TR"],
+    9: ["LR"],
+    10: ["TL", "BR"],
+    11: ["BR"],
+    12: ["TB"],
+    13: ["LB"],
+    14: ["LT"],
+}
 
 
 class DensePoseResultsCustomContourVisualizer(DensePoseResultsVisualizer):
-    """
-    Contour visualization using marching squares
-    """
+    """Draws contour lines of U and V, found by marching squares, with OpenCV."""
 
     def __init__(self, levels=10, **kwargs):
-        # TODO: colormap is hardcoded
-        cmap = cv2.COLORMAP_PARULA
         if isinstance(levels, int):
-            self.levels = np.linspace(0, 1, levels)
-        else:
-            self.levels = levels
-        if "linewidths" in kwargs:
-            self.linewidths = kwargs["linewidths"]
-        else:
-            self.linewidths = [1] * len(self.levels)
+            levels = np.linspace(0, 1, levels)
+        self.levels = levels
+        self.linewidths = kwargs.get("linewidths", [1] * len(levels))
         self.plot_args = kwargs
-        img_colors_bgr = cv2.applyColorMap((self.levels * 255).astype(np.uint8), cmap)
-        self.level_colors_bgr = [
-            [int(v) for v in img_color_bgr.ravel()] for img_color_bgr in img_colors_bgr
-        ]
+        img_colors_bgr = cv2.applyColorMap((levels * 255).astype(np.uint8), cv2.COLORMAP_PARULA)
+        self.level_colors_bgr = [[int(v) for v in color.ravel()] for color in img_colors_bgr]
 
     def visualize_iuv_arr(self, context, iuv_arr: np.ndarray, bbox_xywh: Boxes) -> None:
         image_bgr = self.get_image_bgr_from_context(context)
         segm = _extract_i_from_iuvarr(iuv_arr)
-        u = _extract_u_from_iuvarr(iuv_arr).astype(float) / 255.0
-        v = _extract_v_from_iuvarr(iuv_arr).astype(float) / 255.0
-        self._contours(image_bgr, u, segm, bbox_xywh)
-        self._contours(image_bgr, v, segm, bbox_xywh)
+        for extractor in (_extract_u_from_iuvarr, _extract_v_from_iuvarr):
+            self._contours(image_bgr, extractor(iuv_arr).astype(float) / 255.0, segm, bbox_xywh)
 
     def _contours(self, image_bgr, arr, segm, bbox_xywh):
+        x0, y0, w, h = bbox_xywh
+        x1 = x0 + w
+        y1 = y0 + h
+
+        def corner_codes(a):
+            return a[:-1, :-1] + a[1:, :-1] * 2 + a[1:, 1:] * 4 + a[:-1, 1:] * 8
+
         for part_idx in range(1, DensePoseDataRelative.N_PART_LABELS + 1):
             mask = segm == part_idx
             if not np.any(mask):
@@ -176,137 +174,49 @@ class DensePoseResultsCustomContourVisualizer(DensePoseResultsVisualizer):
             arr_min = np.amin(arr[mask])
             arr_max = np.amax(arr[mask])
             I, J = np.nonzero(mask)
-            i0 = np.amin(I)
-            i1 = np.amax(I) + 1
-            j0 = np.amin(J)
-            j1 = np.amax(J) + 1
+            i0, i1 = np.amin(I), np.amax(I) + 1
+            j0, j1 = np.amin(J), np.amax(J) + 1
             if (j1 == j0 + 1) or (i1 == i0 + 1):
                 continue
-            Nw = arr.shape[1] - 1
-            Nh = arr.shape[0] - 1
+            bin_mask_codes = corner_codes(mask[i0:i1, j0:j1])
             for level_idx, level in enumerate(self.levels):
                 if (level < arr_min) or (level > arr_max):
                     continue
-                vp = arr[i0:i1, j0:j1] >= level
-                bin_codes = vp[:-1, :-1] + vp[1:, :-1] * 2 + vp[1:, 1:] * 4 + vp[:-1, 1:] * 8
-                mp = mask[i0:i1, j0:j1]
-                bin_mask_codes = mp[:-1, :-1] + mp[1:, :-1] * 2 + mp[1:, 1:] * 4 + mp[:-1, 1:] * 8
-                it = np.nditer(bin_codes, flags=["multi_index"])
-                color_bgr = self.level_colors_bgr[level_idx]
-                linewidth = self.linewidths[level_idx]
-                while not it.finished:
-                    if (it[0] != 0) and (it[0] != 15):
-                        i, j = it.multi_index
-                        if bin_mask_codes[i, j] != 0:
-                            self._draw_line(
-                                image_bgr,
-                                arr,
-                                mask,
-                                level,
-                                color_bgr,
-                                linewidth,
-                                it[0],
-                                it.multi_index,
-                                bbox_xywh,
-                                Nw,
-                                Nh,
-                                (i0, j0),
-                            )
-                    it.iternext()
+                bin_codes = corner_codes(arr[i0:i1, j0:j1] >= level)
+                cells = (bin_codes != 0) & (bin_codes != 15) & (bin_mask_codes != 0)
+                for i, j in zip(*np.nonzero(cells)):
+                    for line in self._cell_lines(arr, level, bin_codes[i, j], i + i0, j + j0):
+                        pt0, pt1 = [
+                            (int(x0 + x * (x1 - x0)), int(y0 + y * (y1 - y0))) for x, y in line
+                        ]
+                        cv2.line(
+                            image_bgr,
+                            pt0,
+                            pt1,
+                            self.level_colors_bgr[level_idx],
+                            self.linewidths[level_idx],
+                        )
 
-    def _draw_line(
-        self,
-        image_bgr,
-        arr,
-        mask,
-        v,
-        color_bgr,
-        linewidth,
-        bin_code,
-        multi_idx,
-        bbox_xywh,
-        Nw,
-        Nh,
-        offset,
-    ):
-        lines = self._bin_code_2_lines(arr, v, bin_code, multi_idx, Nw, Nh, offset)
-        x0, y0, w, h = bbox_xywh
-        x1 = x0 + w
-        y1 = y0 + h
-        for line in lines:
-            x0r, y0r = line[0]
-            x1r, y1r = line[1]
-            pt0 = (int(x0 + x0r * (x1 - x0)), int(y0 + y0r * (y1 - y0)))
-            pt1 = (int(x0 + x1r * (x1 - x0)), int(y0 + y1r * (y1 - y0)))
-            cv2.line(image_bgr, pt0, pt1, color_bgr, linewidth)
-
-    def _bin_code_2_lines(self, arr, v, bin_code, multi_idx, Nw, Nh, offset):
-        i0, j0 = offset
-        i, j = multi_idx
-        i += i0
-        j += j0
+    @staticmethod
+    def _cell_lines(arr, v, bin_code, i, j):
+        """Lines of the level `v` in the cell at (i, j): pairs of (x, y) points, relative to `arr`."""
         v0, v1, v2, v3 = arr[i, j], arr[i + 1, j], arr[i + 1, j + 1], arr[i, j + 1]
+        Nh, Nw = arr.shape[0] - 1, arr.shape[1] - 1
         x0i = float(j) / Nw
         y0j = float(i) / Nh
         He = 1.0 / Nh
         We = 1.0 / Nw
-        if (bin_code == 1) or (bin_code == 14):
-            a = (v - v0) / (v1 - v0)
-            b = (v - v0) / (v3 - v0)
-            pt1 = (x0i, y0j + a * He)
-            pt2 = (x0i + b * We, y0j)
-            return [(pt1, pt2)]
-        elif (bin_code == 2) or (bin_code == 13):
-            a = (v - v0) / (v1 - v0)
-            b = (v - v1) / (v2 - v1)
-            pt1 = (x0i, y0j + a * He)
-            pt2 = (x0i + b * We, y0j + He)
-            return [(pt1, pt2)]
-        elif (bin_code == 3) or (bin_code == 12):
-            a = (v - v0) / (v3 - v0)
-            b = (v - v1) / (v2 - v1)
-            pt1 = (x0i + a * We, y0j)
-            pt2 = (x0i + b * We, y0j + He)
-            return [(pt1, pt2)]
-        elif (bin_code == 4) or (bin_code == 11):
-            a = (v - v1) / (v2 - v1)
-            b = (v - v3) / (v2 - v3)
-            pt1 = (x0i + a * We, y0j + He)
-            pt2 = (x0i + We, y0j + b * He)
-            return [(pt1, pt2)]
-        elif (bin_code == 6) or (bin_code == 9):
-            a = (v - v0) / (v1 - v0)
-            b = (v - v3) / (v2 - v3)
-            pt1 = (x0i, y0j + a * He)
-            pt2 = (x0i + We, y0j + b * He)
-            return [(pt1, pt2)]
-        elif (bin_code == 7) or (bin_code == 8):
-            a = (v - v0) / (v3 - v0)
-            b = (v - v3) / (v2 - v3)
-            pt1 = (x0i + a * We, y0j)
-            pt2 = (x0i + We, y0j + b * He)
-            return [(pt1, pt2)]
-        elif bin_code == 5:
-            a1 = (v - v0) / (v1 - v0)
-            b1 = (v - v1) / (v2 - v1)
-            pt11 = (x0i, y0j + a1 * He)
-            pt12 = (x0i + b1 * We, y0j + He)
-            a2 = (v - v0) / (v3 - v0)
-            b2 = (v - v3) / (v2 - v3)
-            pt21 = (x0i + a2 * We, y0j)
-            pt22 = (x0i + We, y0j + b2 * He)
-            return [(pt11, pt12), (pt21, pt22)]
-        elif bin_code == 10:
-            a1 = (v - v0) / (v3 - v0)
-            b1 = (v - v0) / (v1 - v0)
-            pt11 = (x0i + a1 * We, y0j)
-            pt12 = (x0i, y0j + b1 * He)
-            a2 = (v - v1) / (v2 - v1)
-            b2 = (v - v3) / (v2 - v3)
-            pt21 = (x0i + a2 * We, y0j + He)
-            pt22 = (x0i + We, y0j + b2 * He)
-            return [(pt11, pt12), (pt21, pt22)]
-        return []
+
+        def crossing(edge):
+            if edge == "L":
+                return (x0i, y0j + (v - v0) / (v1 - v0) * He)
+            if edge == "T":
+                return (x0i + (v - v0) / (v3 - v0) * We, y0j)
+            if edge == "B":
+                return (x0i + (v - v1) / (v2 - v1) * We, y0j + He)
+            return (x0i + We, y0j + (v - v3) / (v2 - v3) * He)
+
+        return [(crossing(a), crossing(b)) for a, b in _CONTOUR_LINES.get(int(bin_code), [])]
 
 
 try:
@@ -315,14 +225,15 @@ try:
     matplotlib.use("Agg")
     DensePoseResultsContourVisualizer = DensePoseResultsMplContourVisualizer
 except ModuleNotFoundError:
-    logger = logging.getLogger(__name__)
-    logger.warning("Could not import matplotlib, using custom contour visualizer")
+    logging.getLogger(__name__).warning(
+        "Could not import matplotlib, using custom contour visualizer"
+    )
     DensePoseResultsContourVisualizer = DensePoseResultsCustomContourVisualizer
 
 
 class DensePoseResultsFineSegmentationVisualizer(DensePoseMaskedColormapResultsVisualizer):
     def __init__(self, inplace=True, cmap=cv2.COLORMAP_PARULA, alpha=0.7, **kwargs):
-        super(DensePoseResultsFineSegmentationVisualizer, self).__init__(
+        super().__init__(
             _extract_i_from_iuvarr,
             _extract_i_from_iuvarr,
             inplace,
@@ -335,25 +246,13 @@ class DensePoseResultsFineSegmentationVisualizer(DensePoseMaskedColormapResultsV
 
 class DensePoseResultsUVisualizer(DensePoseMaskedColormapResultsVisualizer):
     def __init__(self, inplace=True, cmap=cv2.COLORMAP_PARULA, alpha=0.7, **kwargs):
-        super(DensePoseResultsUVisualizer, self).__init__(
-            _extract_u_from_iuvarr,
-            _extract_i_from_iuvarr,
-            inplace,
-            cmap,
-            alpha,
-            val_scale=1.0,
-            **kwargs,
+        super().__init__(
+            _extract_u_from_iuvarr, _extract_i_from_iuvarr, inplace, cmap, alpha, val_scale=1.0, **kwargs
         )
 
 
 class DensePoseResultsVVisualizer(DensePoseMaskedColormapResultsVisualizer):
     def __init__(self, inplace=True, cmap=cv2.COLORMAP_PARULA, alpha=0.7, **kwargs):
-        super(DensePoseResultsVVisualizer, self).__init__(
-            _extract_v_from_iuvarr,
-            _extract_i_from_iuvarr,
-            inplace,
-            cmap,
-            alpha,
-            val_scale=1.0,
-            **kwargs,
+        super().__init__(
+            _extract_v_from_iuvarr, _extract_i_from_iuvarr, inplace, cmap, alpha, val_scale=1.0, **kwargs
         )

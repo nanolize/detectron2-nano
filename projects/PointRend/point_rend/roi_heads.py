@@ -6,10 +6,7 @@ from detectron2.modeling import ROI_HEADS_REGISTRY, StandardROIHeads
 
 @ROI_HEADS_REGISTRY.register()
 class PointRendROIHeads(StandardROIHeads):
-    """
-    Identical to StandardROIHeads, except for some weights conversion code to
-    handle old models.
-    """
+    """StandardROIHeads that converts the weights and configs of old PointRend models."""
 
     _version = 2
 
@@ -18,26 +15,23 @@ class PointRendROIHeads(StandardROIHeads):
     ):
         version = local_metadata.get("version", None)
         if version is None or version < 2:
-            logger = logging.getLogger(__name__)
-            logger.warning(
+            logging.getLogger(__name__).warning(
                 "Weight format of PointRend models have changed! "
                 "Please upgrade your models. Applying automatic conversion now ..."
             )
+            renames = {
+                prefix + "mask_point_head": prefix + "mask_head.point_head",
+                prefix + "mask_coarse_head": prefix + "mask_head.coarse_head",
+            }
             for k in list(state_dict.keys()):
-                newk = k
-                if k.startswith(prefix + "mask_point_head"):
-                    newk = k.replace(prefix + "mask_point_head", prefix + "mask_head.point_head")
-                if k.startswith(prefix + "mask_coarse_head"):
-                    newk = k.replace(prefix + "mask_coarse_head", prefix + "mask_head.coarse_head")
-                if newk != k:
-                    state_dict[newk] = state_dict[k]
-                    del state_dict[k]
+                for old, new in renames.items():
+                    if k.startswith(old):
+                        state_dict[k.replace(old, new)] = state_dict.pop(k)
 
     @classmethod
     def _init_mask_head(cls, cfg, input_shape):
         if cfg.MODEL.MASK_ON and cfg.MODEL.ROI_MASK_HEAD.NAME != "PointRendMaskHead":
-            logger = logging.getLogger(__name__)
-            logger.warning(
+            logging.getLogger(__name__).warning(
                 "Config of PointRend models have changed! "
                 "Please upgrade your models. Applying automatic conversion now ..."
             )

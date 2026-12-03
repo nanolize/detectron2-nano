@@ -6,14 +6,13 @@ import logging
 import os
 import sys
 from timeit import default_timer as timer
-from typing import Any, ClassVar, Dict, List
 import torch
 
 from detectron2.data.catalog import DatasetCatalog
 from detectron2.utils.file_io import PathManager
 from detectron2.utils.logger import setup_logger
 
-from densepose.structures import DensePoseDataRelative
+from densepose.structures.data_relative import DensePoseDataRelative
 from densepose.utils.dbhelper import EntrySelector
 from densepose.utils.logger import verbosity_to_level
 from densepose.vis.base import CompoundVisualizer
@@ -33,12 +32,20 @@ LOGGER_NAME = "query_db"
 
 logger = logging.getLogger(LOGGER_NAME)
 
-_ACTION_REGISTRY: Dict[str, "Action"] = {}
+_ACTION_REGISTRY = {}
 
 
 class Action:
+    """A subcommand: subclasses set COMMAND and HELP and are registered with `register_action`."""
+
     @classmethod
-    def add_arguments(cls: type, parser: argparse.ArgumentParser):
+    def add_parser(cls, subparsers):
+        parser = subparsers.add_parser(cls.COMMAND, help=cls.HELP)
+        cls.add_arguments(parser)
+        parser.set_defaults(func=cls.execute)
+
+    @classmethod
+    def add_arguments(cls, parser):
         parser.add_argument(
             "-v",
             "--verbosity",
@@ -47,18 +54,14 @@ class Action:
         )
 
 
-def register_action(cls: type):
-    """
-    Decorator for action classes to automate action registration
-    """
-    global _ACTION_REGISTRY
+def register_action(cls):
     _ACTION_REGISTRY[cls.COMMAND] = cls
     return cls
 
 
 class EntrywiseAction(Action):
     @classmethod
-    def add_arguments(cls: type, parser: argparse.ArgumentParser):
+    def add_arguments(cls, parser):
         super(EntrywiseAction, cls).add_arguments(parser)
         parser.add_argument(
             "dataset", metavar="<dataset>", help="Dataset name (e.g. densepose_coco_2014_train)"
@@ -75,59 +78,38 @@ class EntrywiseAction(Action):
         )
 
     @classmethod
-    def execute(cls: type, args: argparse.Namespace):
+    def execute(cls, args):
         dataset = setup_dataset(args.dataset)
         entry_selector = EntrySelector.from_string(args.selector)
         context = cls.create_context(args)
         if args.max_entries is not None:
-            for _, entry in zip(range(args.max_entries), dataset):
-                if entry_selector(entry):
-                    cls.execute_on_entry(entry, context)
-        else:
-            for entry in dataset:
-                if entry_selector(entry):
-                    cls.execute_on_entry(entry, context)
+            dataset = (entry for _, entry in zip(range(args.max_entries), dataset))
+        for entry in dataset:
+            if entry_selector(entry):
+                cls.execute_on_entry(entry, context)
 
     @classmethod
-    def create_context(cls: type, args: argparse.Namespace) -> Dict[str, Any]:
-        context = {}
-        return context
+    def create_context(cls, args):
+        return {}
 
 
 @register_action
 class PrintAction(EntrywiseAction):
-    """
-    Print action that outputs selected entries to stdout
-    """
-
-    COMMAND: ClassVar[str] = "print"
+    COMMAND = "print"
+    HELP = "Output selected entries to stdout. "
 
     @classmethod
-    def add_parser(cls: type, subparsers: argparse._SubParsersAction):
-        parser = subparsers.add_parser(cls.COMMAND, help="Output selected entries to stdout. ")
-        cls.add_arguments(parser)
-        parser.set_defaults(func=cls.execute)
-
-    @classmethod
-    def add_arguments(cls: type, parser: argparse.ArgumentParser):
-        super(PrintAction, cls).add_arguments(parser)
-
-    @classmethod
-    def execute_on_entry(cls: type, entry: Dict[str, Any], context: Dict[str, Any]):
+    def execute_on_entry(cls, entry, context):
         import pprint
 
-        printer = pprint.PrettyPrinter(indent=2, width=200, compact=True)
-        printer.pprint(entry)
+        pprint.PrettyPrinter(indent=2, width=200, compact=True).pprint(entry)
 
 
 @register_action
 class ShowAction(EntrywiseAction):
-    """
-    Show action that visualizes selected entries on an image
-    """
-
-    COMMAND: ClassVar[str] = "show"
-    VISUALIZERS: ClassVar[Dict[str, object]] = {
+    COMMAND = "show"
+    HELP = "Visualize selected entries"
+    VISUALIZERS = {
         "dp_segm": DensePoseDataCoarseSegmentationVisualizer(),
         "dp_i": DensePoseDataPointsIVisualizer(),
         "dp_u": DensePoseDataPointsUVisualizer(),
@@ -137,13 +119,7 @@ class ShowAction(EntrywiseAction):
     }
 
     @classmethod
-    def add_parser(cls: type, subparsers: argparse._SubParsersAction):
-        parser = subparsers.add_parser(cls.COMMAND, help="Visualize selected entries")
-        cls.add_arguments(parser)
-        parser.set_defaults(func=cls.execute)
-
-    @classmethod
-    def add_arguments(cls: type, parser: argparse.ArgumentParser):
+    def add_arguments(cls, parser):
         super(ShowAction, cls).add_arguments(parser)
         parser.add_argument(
             "visualizations",
@@ -159,7 +135,7 @@ class ShowAction(EntrywiseAction):
         )
 
     @classmethod
-    def execute_on_entry(cls: type, entry: Dict[str, Any], context: Dict[str, Any]):
+    def execute_on_entry(cls, entry, context):
         import cv2
         import numpy as np
 
@@ -167,37 +143,30 @@ class ShowAction(EntrywiseAction):
         image = cv2.imread(image_fpath, cv2.IMREAD_GRAYSCALE)
         image = np.tile(image[:, :, np.newaxis], [1, 1, 3])
         datas = cls._extract_data_for_visualizers_from_entry(context["vis_specs"], entry)
-        visualizer = context["visualizer"]
-        image_vis = visualizer.visualize(image, datas)
-        entry_idx = context["entry_idx"] + 1
-        out_fname = cls._get_out_fname(entry_idx, context["out_fname"])
+        image_vis = context["visualizer"].visualize(image, datas)
+        context["entry_idx"] += 1
+        out_fname = cls._get_out_fname(context["entry_idx"], context["out_fname"])
         cv2.imwrite(out_fname, image_vis)
         logger.info(f"Output saved to {out_fname}")
-        context["entry_idx"] += 1
 
     @classmethod
-    def _get_out_fname(cls: type, entry_idx: int, fname_base: str):
+    def _get_out_fname(cls, entry_idx, fname_base):
         base, ext = os.path.splitext(fname_base)
         return base + ".{0:04d}".format(entry_idx) + ext
 
     @classmethod
-    def create_context(cls: type, args: argparse.Namespace) -> Dict[str, Any]:
+    def create_context(cls, args):
         vis_specs = args.visualizations.split(",")
-        visualizers = []
-        for vis_spec in vis_specs:
-            vis = cls.VISUALIZERS[vis_spec]
-            visualizers.append(vis)
-        context = {
+        return {
             "vis_specs": vis_specs,
-            "visualizer": CompoundVisualizer(visualizers),
+            "visualizer": CompoundVisualizer([cls.VISUALIZERS[spec] for spec in vis_specs]),
             "out_fname": args.output,
             "entry_idx": 0,
         }
-        return context
 
     @classmethod
     def _extract_data_for_visualizers_from_entry(
-        cls: type, vis_specs: List[str], entry: Dict[str, Any]
+        cls, vis_specs, entry
     ):
         dp_list = []
         bbox_list = []
@@ -205,14 +174,9 @@ class ShowAction(EntrywiseAction):
             is_valid, _ = DensePoseDataRelative.validate_annotation(annotation)
             if not is_valid:
                 continue
-            bbox = torch.as_tensor(annotation["bbox"])
-            bbox_list.append(bbox)
-            dp_data = DensePoseDataRelative(annotation)
-            dp_list.append(dp_data)
-        datas = []
-        for vis_spec in vis_specs:
-            datas.append(bbox_list if "bbox" == vis_spec else (bbox_list, dp_list))
-        return datas
+            bbox_list.append(torch.as_tensor(annotation["bbox"]))
+            dp_list.append(DensePoseDataRelative(annotation))
+        return [bbox_list if "bbox" == vis_spec else (bbox_list, dp_list) for vis_spec in vis_specs]
 
 
 def setup_dataset(dataset_name):
@@ -231,7 +195,7 @@ def create_argument_parser() -> argparse.ArgumentParser:
     )
     parser.set_defaults(func=lambda _: parser.print_help(sys.stdout))
     subparsers = parser.add_subparsers(title="Actions")
-    for _, action in _ACTION_REGISTRY.items():
+    for action in _ACTION_REGISTRY.values():
         action.add_parser(subparsers)
     return parser
 
@@ -239,10 +203,9 @@ def create_argument_parser() -> argparse.ArgumentParser:
 def main():
     parser = create_argument_parser()
     args = parser.parse_args()
-    verbosity = getattr(args, "verbosity", None)
     global logger
     logger = setup_logger(name=LOGGER_NAME)
-    logger.setLevel(verbosity_to_level(verbosity))
+    logger.setLevel(verbosity_to_level(getattr(args, "verbosity", None)))
     args.func(args)
 
 

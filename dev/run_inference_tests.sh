@@ -1,38 +1,25 @@
 #!/bin/bash -e
-# Copyright (c) Facebook, Inc. and its affiliates.
+# Evaluates each given config (default: all inference accuracy tests), then runs the demo.
 
 BIN="python tools/train_net.py"
 OUTPUT="inference_test_output"
 NUM_GPUS=2
+RULE="========================================================================"
 
 CFG_LIST=( "${@:1}" )
-
 if [ ${#CFG_LIST[@]} -eq 0 ]; then
   CFG_LIST=( ./configs/quick_schedules/*inference_acc_test.yaml )
 fi
 
-echo "========================================================================"
-echo "Configs to run:"
-echo "${CFG_LIST[@]}"
-echo "========================================================================"
-
+printf '%s\n' "$RULE" "Configs to run:" "${CFG_LIST[*]}" "$RULE"
 
 for cfg in "${CFG_LIST[@]}"; do
-    echo "========================================================================"
-    echo "Running $cfg ..."
-    echo "========================================================================"
-    $BIN \
-      --eval-only \
-      --num-gpus $NUM_GPUS \
-      --config-file "$cfg" \
-      OUTPUT_DIR $OUTPUT
-      rm -rf $OUTPUT
+  printf '%s\n' "$RULE" "Running $cfg ..." "$RULE"
+  $BIN --eval-only --num-gpus $NUM_GPUS --config-file "$cfg" OUTPUT_DIR $OUTPUT
+  rm -rf $OUTPUT
 done
 
-
-echo "========================================================================"
-echo "Running demo.py ..."
-echo "========================================================================"
+printf '%s\n' "$RULE" "Running demo.py ..." "$RULE"
 DEMO_BIN="python demo/demo.py"
 COCO_DIR=datasets/coco/val2014
 mkdir -pv $OUTPUT

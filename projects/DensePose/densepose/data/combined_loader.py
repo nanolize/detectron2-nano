@@ -1,24 +1,13 @@
 # Copyright (c) Facebook, Inc. and its affiliates.
-
-# pyre-unsafe
-
 import random
 from collections import deque
-from typing import Any, Collection, Deque, Iterable, Iterator, List, Sequence
+from typing import Any, Collection, Iterable, Iterator, List, Sequence
 
 Loader = Iterable[Any]
 
 
-def _pooled_next(iterator: Iterator[Any], pool: Deque[Any]):
-    if not pool:
-        pool.extend(next(iterator))
-    return pool.popleft()
-
-
 class CombinedDataLoader:
-    """
-    Combines data loaders using the provided sampling ratios
-    """
+    """Infinite stream of batches drawn from several loaders with the given sampling ratios."""
 
     BATCH_COUNT = 100
 
@@ -30,17 +19,20 @@ class CombinedDataLoader:
     def __iter__(self) -> Iterator[List[Any]]:
         iters = [iter(loader) for loader in self.loaders]
         indices = []
-        pool = [deque()] * len(iters)
-        # infinite iterator, as in D2
+        # One pool for all loaders: what is left of a loader's batch also fills other loaders' slots.
+        pool = deque()
         while True:
             if not indices:
-                # just a buffer of indices, its size doesn't matter
-                # as long as it's a multiple of batch_size
-                k = self.batch_size * self.BATCH_COUNT
-                indices = random.choices(range(len(self.loaders)), self.ratios, k=k)
+                indices = random.choices(
+                    range(len(iters)), self.ratios, k=self.batch_size * self.BATCH_COUNT
+                )
+            batch = []
             try:
-                batch = [_pooled_next(iters[i], pool[i]) for i in indices[: self.batch_size]]
+                for i in indices[: self.batch_size]:
+                    if not pool:
+                        pool.extend(next(iters[i]))
+                    batch.append(pool.popleft())
             except StopIteration:
-                break
+                return
             indices = indices[self.batch_size :]
             yield batch

@@ -1,19 +1,17 @@
-# Copyright (c) Facebook, Inc. and its affiliates.
-
-# pyre-unsafe
 import torch
 
 from densepose.structures.data_relative import DensePoseDataRelative
 
 
 class DensePoseList:
+    """The DensePoseDataRelative (or None) of each box of an image."""
 
     _TORCH_DEVICE_CPU = torch.device("cpu")
 
     def __init__(self, densepose_datas, boxes_xyxy_abs, image_size_hw, device=_TORCH_DEVICE_CPU):
         assert len(densepose_datas) == len(
             boxes_xyxy_abs
-        ), "Attempt to initialize DensePoseList with {} DensePose datas " "and {} boxes".format(
+        ), "Attempt to initialize DensePoseList with {} DensePose datas and {} boxes".format(
             len(densepose_datas), len(boxes_xyxy_abs)
         )
         self.densepose_datas = []
@@ -22,10 +20,9 @@ class DensePoseList:
                 "Attempt to initialize DensePoseList with DensePose datas "
                 "of type {}, expected DensePoseDataRelative".format(type(densepose_data))
             )
-            densepose_data_ondevice = (
+            self.densepose_datas.append(
                 densepose_data.to(device) if densepose_data is not None else None
             )
-            self.densepose_datas.append(densepose_data_ondevice)
         self.boxes_xyxy_abs = boxes_xyxy_abs.to(device)
         self.image_size_hw = image_size_hw
         self.device = device
@@ -42,31 +39,23 @@ class DensePoseList:
         return len(self.densepose_datas)
 
     def __repr__(self):
-        s = self.__class__.__name__ + "("
-        s += "num_instances={}, ".format(len(self.densepose_datas))
-        s += "image_width={}, ".format(self.image_size_hw[1])
-        s += "image_height={})".format(self.image_size_hw[0])
-        return s
+        return "{}(num_instances={}, image_width={}, image_height={})".format(
+            self.__class__.__name__,
+            len(self.densepose_datas),
+            self.image_size_hw[1],
+            self.image_size_hw[0],
+        )
 
     def __getitem__(self, item):
+        """An int gives the data of one box; a slice, a bool mask or indices give a list."""
         if isinstance(item, int):
-            densepose_data_rel = self.densepose_datas[item]
-            return densepose_data_rel
-        elif isinstance(item, slice):
-            densepose_datas_rel = self.densepose_datas[item]
-            boxes_xyxy_abs = self.boxes_xyxy_abs[item]
-            return DensePoseList(
-                densepose_datas_rel, boxes_xyxy_abs, self.image_size_hw, self.device
-            )
+            return self.densepose_datas[item]
+        if isinstance(item, slice):
+            densepose_datas = self.densepose_datas[item]
         elif isinstance(item, torch.Tensor) and (item.dtype == torch.bool):
-            densepose_datas_rel = [self.densepose_datas[i] for i, x in enumerate(item) if x > 0]
-            boxes_xyxy_abs = self.boxes_xyxy_abs[item]
-            return DensePoseList(
-                densepose_datas_rel, boxes_xyxy_abs, self.image_size_hw, self.device
-            )
+            densepose_datas = [self.densepose_datas[i] for i, x in enumerate(item) if x > 0]
         else:
-            densepose_datas_rel = [self.densepose_datas[i] for i in item]
-            boxes_xyxy_abs = self.boxes_xyxy_abs[item]
-            return DensePoseList(
-                densepose_datas_rel, boxes_xyxy_abs, self.image_size_hw, self.device
-            )
+            densepose_datas = [self.densepose_datas[i] for i in item]
+        return DensePoseList(
+            densepose_datas, self.boxes_xyxy_abs[item], self.image_size_hw, self.device
+        )

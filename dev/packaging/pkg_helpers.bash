@@ -1,66 +1,39 @@
 #!/bin/bash -e
-# Copyright (c) Facebook, Inc. and its affiliates.
 
-# Function to retry functions that sometimes timeout or have flaky failures
+# runs a flaky command up to five times
 retry () {
     $*  || (sleep 1 && $*) || (sleep 2 && $*) || (sleep 4 && $*) || (sleep 8 && $*)
 }
-# Install with pip a bit more robustly than the default
+
 pip_install() {
   retry pip install --progress-bar off "$@"
 }
 
-
+# exports the CUDA settings of $CU_VERSION, with the GPU architectures torch's own wheels target
 setup_cuda() {
-  # Now work out the CUDA settings
-  # Like other torch domain libraries, we choose common GPU architectures only.
-  # See https://github.com/pytorch/pytorch/blob/master/torch/utils/cpp_extension.py
-  # and https://github.com/pytorch/vision/blob/main/packaging/pkg_helpers.bash for reference.
   export FORCE_CUDA=1
+  local arch="3.7;5.0;5.2;6.0;6.1+PTX;7.0"
   case "$CU_VERSION" in
-    cu113)
-      export CUDA_HOME=/usr/local/cuda-11.3/
-      export TORCH_CUDA_ARCH_LIST="3.7;5.0;5.2;6.0;6.1+PTX;7.0;7.5+PTX;8.0;8.6+PTX"
-      ;;
-    cu112)
-      export CUDA_HOME=/usr/local/cuda-11.2/
-      export TORCH_CUDA_ARCH_LIST="3.7;5.0;5.2;6.0;6.1+PTX;7.0;7.5+PTX;8.0;8.6+PTX"
-      ;;
-    cu111)
-      export CUDA_HOME=/usr/local/cuda-11.1/
-      export TORCH_CUDA_ARCH_LIST="3.7;5.0;5.2;6.0;6.1+PTX;7.0;7.5+PTX;8.0;8.6+PTX"
-      ;;
-    cu110)
-      export CUDA_HOME=/usr/local/cuda-11.0/
-      export TORCH_CUDA_ARCH_LIST="3.7;5.0;5.2;6.0;6.1+PTX;7.0;7.5+PTX;8.0+PTX"
-      ;;
-    cu102)
-      export CUDA_HOME=/usr/local/cuda-10.2/
-      export TORCH_CUDA_ARCH_LIST="3.7;5.0;5.2;6.0;6.1+PTX;7.0;7.5+PTX"
-      ;;
-    cu101)
-      export CUDA_HOME=/usr/local/cuda-10.1/
-      export TORCH_CUDA_ARCH_LIST="3.7;5.0;5.2;6.0;6.1+PTX;7.0;7.5+PTX"
-      ;;
-    cu100)
-      export CUDA_HOME=/usr/local/cuda-10.0/
-      export TORCH_CUDA_ARCH_LIST="3.7;5.0;5.2;6.0;6.1+PTX;7.0;7.5+PTX"
-      ;;
-    cu92)
-      export CUDA_HOME=/usr/local/cuda-9.2/
-      export TORCH_CUDA_ARCH_LIST="3.7;5.0;5.2;6.0;6.1+PTX;7.0+PTX"
-      ;;
+    cu113|cu112|cu111) arch="$arch;7.5+PTX;8.0;8.6+PTX" ;;
+    cu110) arch="$arch;7.5+PTX;8.0+PTX" ;;
+    cu102|cu101|cu100) arch="$arch;7.5+PTX" ;;
+    cu92) arch="$arch+PTX" ;;
     cpu)
       unset FORCE_CUDA
       export CUDA_VISIBLE_DEVICES=
+      return
       ;;
     *)
       echo "Unrecognized CU_VERSION=$CU_VERSION"
       exit 1
       ;;
   esac
+  local digits=${CU_VERSION#cu}  # 113 is CUDA 11.3
+  export CUDA_HOME=/usr/local/cuda-${digits%?}.${digits: -1}/
+  export TORCH_CUDA_ARCH_LIST="$arch"
 }
 
+# puts the manylinux interpreter of $PYTHON_VERSION first in PATH
 setup_wheel_python() {
   case "$PYTHON_VERSION" in
     3.7) python_abi=cp37-cp37m ;;

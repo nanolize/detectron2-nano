@@ -1,8 +1,5 @@
-# Copyright (c) Facebook, Inc. and its affiliates.
-
-# pyre-unsafe
-from .data.datasets import builtin  # just to register data
-from .converters import builtin as builtin_converters  # register converters
+from .data.datasets import builtin  # registers the datasets
+from .converters import builtin as builtin_converters  # registers the converters
 from .config import (
     add_densepose_config,
     add_densepose_head_config,

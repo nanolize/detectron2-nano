@@ -1,24 +1,8 @@
-# Copyright (c) Facebook, Inc. and its affiliates.
 """
-Backward compatibility of configs.
-
-Instructions to bump version:
-+ It's not needed to bump version if new keys are added.
-  It's only needed when backward-incompatible changes happen
-  (i.e., some existing keys disappear, or the meaning of a key changes)
-+ To bump version, do the following:
-    1. Increment _C.VERSION in defaults.py
-    2. Add a converter in this file.
-
-      Each ConverterVX has a function "upgrade" which in-place upgrades config from X-1 to X,
-      and a function "downgrade" which in-place downgrades config from X to X-1
-
-      In each function, VERSION is left unchanged.
-
-      Each converter assumes that its input has the relevant keys
-      (i.e., the input is not a partial config).
-    3. Run the tests (test_config.py) to make sure the upgrade & downgrade
-       functions are consistent.
+A backward-incompatible change of the config keys needs a new version: increment
+_C.VERSION in defaults.py and add a ConverterV{N} here, whose `upgrade` converts a full
+(not partial) config in place from N-1 to N and whose `downgrade` does the reverse.
+Neither touches VERSION.
 """
 
 import logging
@@ -30,14 +14,12 @@ from .defaults import _C
 __all__ = ["upgrade_config", "downgrade_config"]
 
 
-def upgrade_config(cfg: CN, to_version: Optional[int] = None) -> CN:
-    """
-    Upgrade a config from its current version to a newer version.
+def _converter(version: int):
+    return globals()["ConverterV" + str(version)]
 
-    Args:
-        cfg (CfgNode):
-        to_version (int): defaults to the latest version.
-    """
+
+def upgrade_config(cfg: CN, to_version: Optional[int] = None) -> CN:
+    """Returns a copy upgraded to `to_version` (default: the latest)."""
     cfg = cfg.clone()
     if to_version is None:
         to_version = _C.VERSION
@@ -45,50 +27,38 @@ def upgrade_config(cfg: CN, to_version: Optional[int] = None) -> CN:
     assert cfg.VERSION <= to_version, "Cannot upgrade from v{} to v{}!".format(
         cfg.VERSION, to_version
     )
-    for k in range(cfg.VERSION, to_version):
-        converter = globals()["ConverterV" + str(k + 1)]
-        converter.upgrade(cfg)
-        cfg.VERSION = k + 1
+    for k in range(cfg.VERSION + 1, to_version + 1):
+        _converter(k).upgrade(cfg)
+        cfg.VERSION = k
     return cfg
 
 
 def downgrade_config(cfg: CN, to_version: int) -> CN:
     """
-    Downgrade a config from its current version to an older version.
-
-    Args:
-        cfg (CfgNode):
-        to_version (int):
-
-    Note:
-        A general downgrade of arbitrary configs is not always possible due to the
-        different functionalities in different versions.
-        The purpose of downgrade is only to recover the defaults in old versions,
-        allowing it to load an old partial yaml config.
-        Therefore, the implementation only needs to fill in the default values
-        in the old version when a general downgrade is not possible.
+    Returns a copy downgraded to `to_version`. It only has to recover the defaults of the
+    old version, so that an old partial yaml can be merged; it is no general conversion.
     """
     cfg = cfg.clone()
     assert cfg.VERSION >= to_version, "Cannot downgrade from v{} to v{}!".format(
         cfg.VERSION, to_version
     )
     for k in range(cfg.VERSION, to_version, -1):
-        converter = globals()["ConverterV" + str(k)]
-        converter.downgrade(cfg)
+        _converter(k).downgrade(cfg)
         cfg.VERSION = k - 1
     return cfg
 
 
-def guess_version(cfg: CN, filename: str) -> int:
-    """
-    Guess the version of a partial config where the VERSION field is not specified.
-    Returns the version, or the latest if cannot make a guess.
+def _lookup(cfg: CN, keys: List[str]):
+    for k in keys:
+        cfg = cfg[k]
+    return cfg
 
-    This makes it easier for users to migrate.
-    """
+
+def guess_version(cfg: CN, filename: str) -> int:
+    """The version of a partial config without VERSION; the latest when nothing tells."""
     logger = logging.getLogger(__name__)
 
-    def _has(name: str) -> bool:
+    def has(name: str) -> bool:
         cur = cfg
         for n in name.split("."):
             if n not in cur:
@@ -96,59 +66,35 @@ def guess_version(cfg: CN, filename: str) -> int:
             cur = cur[n]
         return True
 
-    # Most users' partial configs have "MODEL.WEIGHT", so guess on it
-    ret = None
-    if _has("MODEL.WEIGHT") or _has("TEST.AUG_ON"):
-        ret = 1
-
-    if ret is not None:
-        logger.warning("Config '{}' has no VERSION. Assuming it to be v{}.".format(filename, ret))
-    else:
-        ret = _C.VERSION
-        logger.warning(
-            "Config '{}' has no VERSION. Assuming it to be compatible with latest v{}.".format(
-                filename, ret
-            )
+    if has("MODEL.WEIGHT") or has("TEST.AUG_ON"):
+        logger.warning("Config '{}' has no VERSION. Assuming it to be v{}.".format(filename, 1))
+        return 1
+    logger.warning(
+        "Config '{}' has no VERSION. Assuming it to be compatible with latest v{}.".format(
+            filename, _C.VERSION
         )
-    return ret
+    )
+    return _C.VERSION
 
 
 def _rename(cfg: CN, old: str, new: str) -> None:
-    old_keys = old.split(".")
-    new_keys = new.split(".")
+    *old_parents, old_key = old.split(".")
+    *new_parents, new_key = new.split(".")
 
-    def _set(key_seq: List[str], val: str) -> None:
-        cur = cfg
-        for k in key_seq[:-1]:
-            if k not in cur:
-                cur[k] = CN()
-            cur = cur[k]
-        cur[key_seq[-1]] = val
+    target = cfg
+    for k in new_parents:
+        target = target.setdefault(k, CN())
+    target[new_key] = _lookup(cfg, old_parents)[old_key]
 
-    def _get(key_seq: List[str]) -> CN:
-        cur = cfg
-        for k in key_seq:
-            cur = cur[k]
-        return cur
-
-    def _del(key_seq: List[str]) -> None:
-        cur = cfg
-        for k in key_seq[:-1]:
-            cur = cur[k]
-        del cur[key_seq[-1]]
-        if len(cur) == 0 and len(key_seq) > 1:
-            _del(key_seq[:-1])
-
-    _set(new_keys, _get(old_keys))
-    _del(old_keys)
+    # Remove the old key, and the nodes that this leaves empty.
+    del _lookup(cfg, old_parents)[old_key]
+    while old_parents and len(_lookup(cfg, old_parents)) == 0:
+        old_key = old_parents.pop()
+        del _lookup(cfg, old_parents)[old_key]
 
 
 class _RenameConverter:
-    """
-    A converter that handles simple rename.
-    """
-
-    RENAME: List[Tuple[str, str]] = []  # list of tuples of (old name, new name)
+    RENAME: List[Tuple[str, str]] = []  # (old name, new name)
 
     @classmethod
     def upgrade(cls, cfg: CN) -> None:
@@ -166,10 +112,6 @@ class ConverterV1(_RenameConverter):
 
 
 class ConverterV2(_RenameConverter):
-    """
-    A large bulk of rename, before public release.
-    """
-
     RENAME = [
         ("MODEL.WEIGHT", "MODEL.WEIGHTS"),
         ("MODEL.PANOPTIC_FPN.SEMANTIC_LOSS_SCALE", "MODEL.SEM_SEG_HEAD.LOSS_WEIGHT"),
@@ -204,18 +146,13 @@ class ConverterV2(_RenameConverter):
     def upgrade(cls, cfg: CN) -> None:
         super().upgrade(cfg)
 
+        # The anchor keys of the active architecture move to ANCHOR_GENERATOR; the other's go.
+        used, unused = "RPN", "RETINANET"
         if cfg.MODEL.META_ARCHITECTURE == "RetinaNet":
-            _rename(
-                cfg, "MODEL.RETINANET.ANCHOR_ASPECT_RATIOS", "MODEL.ANCHOR_GENERATOR.ASPECT_RATIOS"
-            )
-            _rename(cfg, "MODEL.RETINANET.ANCHOR_SIZES", "MODEL.ANCHOR_GENERATOR.SIZES")
-            del cfg["MODEL"]["RPN"]["ANCHOR_SIZES"]
-            del cfg["MODEL"]["RPN"]["ANCHOR_ASPECT_RATIOS"]
-        else:
-            _rename(cfg, "MODEL.RPN.ANCHOR_ASPECT_RATIOS", "MODEL.ANCHOR_GENERATOR.ASPECT_RATIOS")
-            _rename(cfg, "MODEL.RPN.ANCHOR_SIZES", "MODEL.ANCHOR_GENERATOR.SIZES")
-            del cfg["MODEL"]["RETINANET"]["ANCHOR_SIZES"]
-            del cfg["MODEL"]["RETINANET"]["ANCHOR_ASPECT_RATIOS"]
+            used, unused = unused, used
+        for key, new_key in (("ANCHOR_ASPECT_RATIOS", "ASPECT_RATIOS"), ("ANCHOR_SIZES", "SIZES")):
+            _rename(cfg, f"MODEL.{used}.{key}", f"MODEL.ANCHOR_GENERATOR.{new_key}")
+            del cfg["MODEL"][unused][key]
         del cfg["MODEL"]["RETINANET"]["ANCHOR_STRIDES"]
 
     @classmethod
@@ -226,4 +163,4 @@ class ConverterV2(_RenameConverter):
         _rename(cfg, "MODEL.ANCHOR_GENERATOR.SIZES", "MODEL.RPN.ANCHOR_SIZES")
         cfg.MODEL.RETINANET.ANCHOR_ASPECT_RATIOS = cfg.MODEL.RPN.ANCHOR_ASPECT_RATIOS
         cfg.MODEL.RETINANET.ANCHOR_SIZES = cfg.MODEL.RPN.ANCHOR_SIZES
-        cfg.MODEL.RETINANET.ANCHOR_STRIDES = []  # this is not used anywhere in any version
+        cfg.MODEL.RETINANET.ANCHOR_STRIDES = []

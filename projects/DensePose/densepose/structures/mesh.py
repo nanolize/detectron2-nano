@@ -1,10 +1,6 @@
-# Copyright (c) Facebook, Inc. and its affiliates. All Rights Reserved
-
-# pyre-unsafe
-
 import pickle
 from functools import lru_cache
-from typing import Dict, Optional, Tuple
+from typing import Dict, Optional
 import torch
 
 from detectron2.utils.file_io import PathManager
@@ -12,12 +8,8 @@ from detectron2.utils.file_io import PathManager
 from densepose.data.meshes.catalog import MeshCatalog, MeshInfo
 
 
-def _maybe_copy_to_device(
-    attribute: Optional[torch.Tensor], device: torch.device
-) -> Optional[torch.Tensor]:
-    if attribute is None:
-        return None
-    return attribute.to(device)
+def _maybe_copy_to_device(attribute, device):
+    return None if attribute is None else attribute.to(device)
 
 
 class Mesh:
@@ -33,21 +25,14 @@ class Mesh:
     ):
         """
         Args:
-            vertices (tensor [N, 3] of float32): vertex coordinates in 3D
-            faces (tensor [M, 3] of long): triangular face represented as 3
-                vertex indices
-            geodists (tensor [N, N] of float32): geodesic distances from
-                vertex `i` to vertex `j` (optional, default: None)
-            symmetry (dict: str -> tensor): various mesh symmetry data:
-                - "vertex_transforms": vertex mapping under horizontal flip,
-                  tensor of size [N] of type long; vertex `i` is mapped to
-                  vertex `tensor[i]` (optional, default: None)
-            texcoords (tensor [N, 2] of float32): texture coordinates, i.e. global
-                and normalized mesh UVs (optional, default: None)
-            mesh_info (MeshInfo type): necessary to load the attributes on-the-go,
-                can be used instead of passing all the variables one by one
-            device (torch.device): device of the Mesh. If not provided, will use
-                the device of the vertices
+            vertices: float32 [N, 3], coordinates in 3D
+            faces: long [M, 3], the vertex indices of each triangle
+            geodists: float32 [N, N], geodesic distances between vertices
+            symmetry: "vertex_transforms" is a long tensor [N], the vertex that each vertex
+                maps to under a horizontal flip
+            texcoords: float32 [N, 2], normalized global UV of each vertex
+            mesh_info: where to load from, on first use, what is not given
+            device: by default that of the given tensors
         """
         self._vertices = vertices
         self._faces = faces
@@ -59,23 +44,15 @@ class Mesh:
 
         assert self._vertices is not None or self.mesh_info is not None
 
-        all_fields = [self._vertices, self._faces, self._geodists, self._texcoords]
-
+        tensors = [t for t in (vertices, faces, geodists, texcoords) if t is not None]
         if self.device is None:
-            for field in all_fields:
-                if field is not None:
-                    self.device = field.device
-                    break
-            if self.device is None and symmetry is not None:
-                for key in symmetry:
-                    self.device = symmetry[key].device
-                    break
-            self.device = torch.device("cpu") if self.device is None else self.device
+            given = tensors + list((symmetry or {}).values())
+            self.device = given[0].device if given else torch.device("cpu")
 
-        assert all([var.device == self.device for var in all_fields if var is not None])
+        assert all(t.device == self.device for t in tensors)
         if symmetry:
-            assert all(symmetry[key].device == self.device for key in symmetry)
-        if texcoords and vertices:
+            assert all(t.device == self.device for t in symmetry.values())
+        if texcoords is not None and vertices is not None:
             assert len(vertices) == len(texcoords)
 
     def to(self, device: torch.device):
@@ -124,48 +101,35 @@ class Mesh:
 
     def get_geodists(self):
         if self.geodists is None:
-            self.geodists = self._compute_geodists()
+            self._geodists = self._compute_geodists()
         return self.geodists
 
     def _compute_geodists(self):
-        # TODO: compute using Laplace-Beltrami
-        geodists = None
-        return geodists
+        # not implemented
+        return None
 
 
-def load_mesh_data(
-    mesh_fpath: str, field: str, device: Optional[torch.device] = None
-) -> Tuple[Optional[torch.Tensor], Optional[torch.Tensor]]:
+def load_mesh_data(mesh_fpath: str, field: str, device: Optional[torch.device] = None):
+    """`field`: "vertices" or "faces"; both load as float tensors."""
     with PathManager.open(mesh_fpath, "rb") as hFile:
-        # pyre-fixme[7]: Expected `Tuple[Optional[Tensor], Optional[Tensor]]` but
-        #  got `Tensor`.
         return torch.as_tensor(pickle.load(hFile)[field], dtype=torch.float).to(device)
-    # pyrefly: ignore [bad-return]
-    return None
 
 
-def load_mesh_auxiliary_data(
-    fpath: str, device: Optional[torch.device] = None
-) -> Optional[torch.Tensor]:
+def load_mesh_auxiliary_data(fpath: str, device: Optional[torch.device] = None):
     fpath_local = PathManager.get_local_path(fpath)
     with PathManager.open(fpath_local, "rb") as hFile:
         return torch.as_tensor(pickle.load(hFile), dtype=torch.float).to(device)
-    return None
 
 
 @lru_cache()
-def load_mesh_symmetry(
-    symmetry_fpath: str, device: Optional[torch.device] = None
-) -> Optional[Dict[str, torch.Tensor]]:
+def load_mesh_symmetry(symmetry_fpath: str, device: Optional[torch.device] = None):
     with PathManager.open(symmetry_fpath, "rb") as hFile:
         symmetry_loaded = pickle.load(hFile)
-        symmetry = {
-            "vertex_transforms": torch.as_tensor(
-                symmetry_loaded["vertex_transforms"], dtype=torch.long
-            ).to(device),
-        }
-        return symmetry
-    return None
+    return {
+        "vertex_transforms": torch.as_tensor(
+            symmetry_loaded["vertex_transforms"], dtype=torch.long
+        ).to(device),
+    }
 
 
 @lru_cache()

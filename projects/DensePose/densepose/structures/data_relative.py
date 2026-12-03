@@ -1,9 +1,9 @@
-# Copyright (c) Facebook, Inc. and its affiliates.
-
-# pyre-unsafe
 import numpy as np
 import torch
+from fvcore.transforms.transform import HFlipTransform
 from torch.nn import functional as F
+
+from detectron2.data.transforms.transform import RotationTransform
 
 from densepose.data.meshes.catalog import MeshCatalog
 from densepose.structures.mesh import load_mesh_symmetry
@@ -12,36 +12,23 @@ from densepose.structures.transform_data import DensePoseTransformData
 
 class DensePoseDataRelative:
     """
-    Dense pose relative annotations that can be applied to any bounding box:
-        x - normalized X coordinates [0, 255] of annotated points
-        y - normalized Y coordinates [0, 255] of annotated points
-        i - body part labels 0,...,24 for annotated points
-        u - body part U coordinates [0, 1] for annotated points
-        v - body part V coordinates [0, 1] for annotated points
-        segm - 256x256 segmentation mask with values 0,...,14
-    To obtain absolute x and y data wrt some bounding box one needs to first
-    divide the data by 256, multiply by the respective bounding box size
-    and add bounding box offset:
-        x_img = x0 + x_norm * w / 256.0
-        y_img = y0 + y_norm * h / 256.0
-    Segmentation masks are typically sampled to get image-based masks.
+    DensePose annotations of one instance, relative to its bounding box (x0, y0, w, h):
+        x, y - coordinates of the annotated points in [0, 255]; in the image they are
+               x0 + x * w / 256 and y0 + y * h / 256
+        i - body part labels 0, ..., 24 of the points
+        u, v - coordinates of the points on their part, in [0, 1]
+        vertex_ids, mesh_id - mesh vertex of each point (continuous surface embeddings)
+        segm - 256 x 256 segmentation mask with values 0, ..., 14
+    Of i, u, v, vertex_ids, mesh_id and segm, only what the annotation has is set.
     """
 
-    # Key for normalized X coordinates in annotation dict
     X_KEY = "dp_x"
-    # Key for normalized Y coordinates in annotation dict
     Y_KEY = "dp_y"
-    # Key for U part coordinates in annotation dict (used in chart-based annotations)
     U_KEY = "dp_U"
-    # Key for V part coordinates in annotation dict (used in chart-based annotations)
     V_KEY = "dp_V"
-    # Key for I point labels in annotation dict (used in chart-based annotations)
     I_KEY = "dp_I"
-    # Key for segmentation mask in annotation dict
     S_KEY = "dp_masks"
-    # Key for vertex ids (used in continuous surface embeddings annotations)
     VERTEX_IDS_KEY = "dp_vertex"
-    # Key for mesh id (used in continuous surface embeddings annotations)
     MESH_NAME_KEY = "ref_model"
     # Number of body parts in segmentation masks
     N_BODY_PARTS = 14
@@ -49,38 +36,32 @@ class DensePoseDataRelative:
     N_PART_LABELS = 24
     MASK_SIZE = 256
 
+    _IUV_KEYS = [I_KEY, U_KEY, V_KEY]
+    _CSE_KEYS = [VERTEX_IDS_KEY, MESH_NAME_KEY]
+
     def __init__(self, annotation, cleanup=False):
-        self.x = torch.as_tensor(annotation[DensePoseDataRelative.X_KEY])
-        self.y = torch.as_tensor(annotation[DensePoseDataRelative.Y_KEY])
-        if (
-            DensePoseDataRelative.I_KEY in annotation
-            and DensePoseDataRelative.U_KEY in annotation
-            and DensePoseDataRelative.V_KEY in annotation
-        ):
-            self.i = torch.as_tensor(annotation[DensePoseDataRelative.I_KEY])
-            self.u = torch.as_tensor(annotation[DensePoseDataRelative.U_KEY])
-            self.v = torch.as_tensor(annotation[DensePoseDataRelative.V_KEY])
-        if (
-            DensePoseDataRelative.VERTEX_IDS_KEY in annotation
-            and DensePoseDataRelative.MESH_NAME_KEY in annotation
-        ):
-            self.vertex_ids = torch.as_tensor(
-                annotation[DensePoseDataRelative.VERTEX_IDS_KEY], dtype=torch.long
-            )
-            self.mesh_id = MeshCatalog.get_mesh_id(annotation[DensePoseDataRelative.MESH_NAME_KEY])
-        if DensePoseDataRelative.S_KEY in annotation:
-            self.segm = DensePoseDataRelative.extract_segmentation_mask(annotation)
+        """`cleanup` removes the DensePose keys from `annotation`."""
+        cls = DensePoseDataRelative
+        self.x = torch.as_tensor(annotation[cls.X_KEY])
+        self.y = torch.as_tensor(annotation[cls.Y_KEY])
+        if all(key in annotation for key in cls._IUV_KEYS):
+            self.i = torch.as_tensor(annotation[cls.I_KEY])
+            self.u = torch.as_tensor(annotation[cls.U_KEY])
+            self.v = torch.as_tensor(annotation[cls.V_KEY])
+        if all(key in annotation for key in cls._CSE_KEYS):
+            self.vertex_ids = torch.as_tensor(annotation[cls.VERTEX_IDS_KEY], dtype=torch.long)
+            self.mesh_id = MeshCatalog.get_mesh_id(annotation[cls.MESH_NAME_KEY])
+        if cls.S_KEY in annotation:
+            self.segm = cls.extract_segmentation_mask(annotation)
         self.device = torch.device("cpu")
         if cleanup:
-            DensePoseDataRelative.cleanup_annotation(annotation)
+            cls.cleanup_annotation(annotation)
 
     def to(self, device):
         if self.device == device:
             return self
         new_data = DensePoseDataRelative.__new__(DensePoseDataRelative)
-        new_data.x = self.x.to(device)
-        new_data.y = self.y.to(device)
-        for attr in ["i", "u", "v", "vertex_ids", "segm"]:
+        for attr in ["x", "y", "i", "u", "v", "vertex_ids", "segm"]:
             if hasattr(self, attr):
                 setattr(new_data, attr, getattr(self, attr).to(device))
         if hasattr(self, "mesh_id"):
@@ -90,98 +71,65 @@ class DensePoseDataRelative:
 
     @staticmethod
     def extract_segmentation_mask(annotation):
+        """
+        The "dp_masks" of the annotation as one mask: a tensor is returned as it is, an RLE
+        gives a 0/1 mask, and of a list of RLEs, the i-th one (empty ones aside) is drawn
+        with the value i + 1.
+        """
         import pycocotools.mask as mask_utils
 
-        # TODO: annotation instance is accepted if it contains either
-        # DensePose segmentation or instance segmentation. However, here we
-        # only rely on DensePose segmentation
         poly_specs = annotation[DensePoseDataRelative.S_KEY]
         if isinstance(poly_specs, torch.Tensor):
-            # data is already given as mask tensors, no need to decode
             return poly_specs
         segm = torch.zeros((DensePoseDataRelative.MASK_SIZE,) * 2, dtype=torch.float32)
         if isinstance(poly_specs, dict):
-            if poly_specs:
-                mask = mask_utils.decode(poly_specs)
-                segm[mask > 0] = 1
-        else:
-            for i in range(len(poly_specs)):
-                poly_i = poly_specs[i]
-                if poly_i:
-                    mask_i = mask_utils.decode(poly_i)
-                    segm[mask_i > 0] = i + 1
+            poly_specs = [poly_specs]
+        for i, poly in enumerate(poly_specs):
+            if poly:
+                segm[mask_utils.decode(poly) > 0] = i + 1
         return segm
 
     @staticmethod
     def validate_annotation(annotation):
-        for key in [
-            DensePoseDataRelative.X_KEY,
-            DensePoseDataRelative.Y_KEY,
-        ]:
+        """Returns (is valid, None or the reason why not)."""
+        cls = DensePoseDataRelative
+        for key in [cls.X_KEY, cls.Y_KEY]:
             if key not in annotation:
                 return False, "no {key} data in the annotation".format(key=key)
-        valid_for_iuv_setting = all(
-            key in annotation
-            for key in [
-                DensePoseDataRelative.I_KEY,
-                DensePoseDataRelative.U_KEY,
-                DensePoseDataRelative.V_KEY,
-            ]
-        )
-        valid_for_cse_setting = all(
-            key in annotation
-            for key in [
-                DensePoseDataRelative.VERTEX_IDS_KEY,
-                DensePoseDataRelative.MESH_NAME_KEY,
-            ]
-        )
-        if not valid_for_iuv_setting and not valid_for_cse_setting:
+        if not any(
+            all(key in annotation for key in keys) for keys in (cls._IUV_KEYS, cls._CSE_KEYS)
+        ):
             return (
                 False,
                 "expected either {} (IUV setting) or {} (CSE setting) annotations".format(
-                    ", ".join(
-                        [
-                            DensePoseDataRelative.I_KEY,
-                            DensePoseDataRelative.U_KEY,
-                            DensePoseDataRelative.V_KEY,
-                        ]
-                    ),
-                    ", ".join(
-                        [
-                            DensePoseDataRelative.VERTEX_IDS_KEY,
-                            DensePoseDataRelative.MESH_NAME_KEY,
-                        ]
-                    ),
+                    ", ".join(cls._IUV_KEYS), ", ".join(cls._CSE_KEYS)
                 ),
             )
         return True, None
 
     @staticmethod
     def cleanup_annotation(annotation):
-        for key in [
-            DensePoseDataRelative.X_KEY,
-            DensePoseDataRelative.Y_KEY,
-            DensePoseDataRelative.I_KEY,
-            DensePoseDataRelative.U_KEY,
-            DensePoseDataRelative.V_KEY,
-            DensePoseDataRelative.S_KEY,
-            DensePoseDataRelative.VERTEX_IDS_KEY,
-            DensePoseDataRelative.MESH_NAME_KEY,
-        ]:
+        cls = DensePoseDataRelative
+        for key in [cls.X_KEY, cls.Y_KEY, cls.S_KEY] + cls._IUV_KEYS + cls._CSE_KEYS:
             if key in annotation:
                 del annotation[key]
 
     def apply_transform(self, transforms, densepose_transform_data):
+        """
+        Applies, in place, the horizontal flips and rotations of the TransformList
+        `transforms`; the other transforms keep box-relative data as it is.
+        """
         self._transform_pts(transforms, densepose_transform_data)
         if hasattr(self, "segm"):
             self._transform_segm(transforms, densepose_transform_data)
 
-    def _transform_pts(self, transforms, dp_transform_data):
-        import detectron2.data.transforms as T
+    @staticmethod
+    def _is_hflipped(transforms):
+        # HFlipTransform is taken to be the only transform that flips.
+        return sum(isinstance(t, HFlipTransform) for t in transforms.transforms) % 2 == 1
 
-        # NOTE: This assumes that HorizFlipTransform is the only one that does flip
-        do_hflip = sum(isinstance(t, T.HFlipTransform) for t in transforms.transforms) % 2 == 1
-        if do_hflip:
+    def _transform_pts(self, transforms, dp_transform_data):
+        if self._is_hflipped(transforms):
             self.x = self.MASK_SIZE - self.x
             if hasattr(self, "i"):
                 self._flip_iuv_semantics(dp_transform_data)
@@ -189,7 +137,7 @@ class DensePoseDataRelative:
                 self._flip_vertices()
 
         for t in transforms.transforms:
-            if isinstance(t, T.RotationTransform):
+            if isinstance(t, RotationTransform):
                 xy_scale = np.array((t.w, t.h)) / DensePoseDataRelative.MASK_SIZE
                 xy = t.apply_coords(np.stack((self.x, self.y), axis=1) * xy_scale)
                 self.x, self.y = torch.tensor(xy / xy_scale, dtype=self.x.dtype).T
@@ -200,15 +148,16 @@ class DensePoseDataRelative:
         pt_label_symmetries = dp_transform_data.point_label_symmetries
         for i in range(self.N_PART_LABELS):
             if i + 1 in i_old:
-                annot_indices_i = i_old == i + 1
+                points = i_old == i + 1
                 if pt_label_symmetries[i + 1] != i + 1:
-                    self.i[annot_indices_i] = pt_label_symmetries[i + 1]
-                u_loc = (self.u[annot_indices_i] * 255).long()
-                v_loc = (self.v[annot_indices_i] * 255).long()
-                self.u[annot_indices_i] = uv_symmetries["U_transforms"][i][v_loc, u_loc].to(
+                    self.i[points] = pt_label_symmetries[i + 1]
+                # The symmetry tables of a part are 256 x 256, indexed [v, u].
+                u_loc = (self.u[points] * 255).long()
+                v_loc = (self.v[points] * 255).long()
+                self.u[points] = uv_symmetries["U_transforms"][i][v_loc, u_loc].to(
                     device=self.u.device
                 )
-                self.v[annot_indices_i] = uv_symmetries["V_transforms"][i][v_loc, u_loc].to(
+                self.v[points] = uv_symmetries["V_transforms"][i][v_loc, u_loc].to(
                     device=self.v.device
                 )
 
@@ -220,16 +169,12 @@ class DensePoseDataRelative:
         self.vertex_ids = mesh_symmetry["vertex_transforms"][self.vertex_ids]
 
     def _transform_segm(self, transforms, dp_transform_data):
-        import detectron2.data.transforms as T
-
-        # NOTE: This assumes that HorizFlipTransform is the only one that does flip
-        do_hflip = sum(isinstance(t, T.HFlipTransform) for t in transforms.transforms) % 2 == 1
-        if do_hflip:
+        if self._is_hflipped(transforms):
             self.segm = torch.flip(self.segm, [1])
             self._flip_segm_semantics(dp_transform_data)
 
         for t in transforms.transforms:
-            if isinstance(t, T.RotationTransform):
+            if isinstance(t, RotationTransform):
                 self._transform_segm_rotation(t)
 
     def _flip_segm_semantics(self, dp_transform_data):
@@ -240,6 +185,7 @@ class DensePoseDataRelative:
                 self.segm[old_segm == i + 1] = mask_label_symmetries[i + 1]
 
     def _transform_segm_rotation(self, rotation):
-        self.segm = F.interpolate(self.segm[None, None, :], (rotation.h, rotation.w)).numpy()
-        self.segm = torch.tensor(rotation.apply_segmentation(self.segm[0, 0]))[None, None, :]
-        self.segm = F.interpolate(self.segm, [DensePoseDataRelative.MASK_SIZE] * 2)[0, 0]
+        # The mask is rotated at the size of the image and brought back to MASK_SIZE.
+        segm = F.interpolate(self.segm[None, None, :], (rotation.h, rotation.w)).numpy()
+        segm = torch.tensor(rotation.apply_segmentation(segm[0, 0]))[None, None, :]
+        self.segm = F.interpolate(segm, [DensePoseDataRelative.MASK_SIZE] * 2)[0, 0]

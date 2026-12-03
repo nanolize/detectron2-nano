@@ -1,11 +1,7 @@
-# -*- coding: utf-8 -*-
-# Copyright (c) Facebook, Inc. and its affiliates.
-
 from .build import META_ARCH_REGISTRY, build_model  # isort:skip
 
+# importing a meta architecture registers it
 from .panoptic_fpn import PanopticFPN
-
-# import all the meta_arch, so they will be registered
 from .rcnn import GeneralizedRCNN, ProposalNetwork
 from .dense_detector import DenseDetector
 from .retinanet import RetinaNet

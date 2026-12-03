@@ -1,9 +1,9 @@
 from omegaconf import OmegaConf
 
 import detectron2.data.transforms as T
-from detectron2.config import LazyCall as L
-from detectron2.data import (
-    DatasetMapper,
+from detectron2.config.lazy import LazyCall as L
+from detectron2.data.dataset_mapper import DatasetMapper
+from detectron2.data.build import (
     build_detection_test_loader,
     build_detection_train_loader,
     get_detection_dataset_dicts,
@@ -35,14 +35,10 @@ dataloader.test = L(build_detection_test_loader)(
     dataset=L(get_detection_dataset_dicts)(names="coco_2017_val", filter_empty=False),
     mapper=L(DatasetMapper)(
         is_train=False,
-        augmentations=[
-            L(T.ResizeShortestEdge)(short_edge_length=800, max_size=1333),
-        ],
+        augmentations=[L(T.ResizeShortestEdge)(short_edge_length=800, max_size=1333)],
         image_format="${...train.mapper.image_format}",
     ),
     num_workers=4,
 )
 
-dataloader.evaluator = L(COCOEvaluator)(
-    dataset_name="${..test.dataset.names}",
-)
+dataloader.evaluator = L(COCOEvaluator)(dataset_name="${..test.dataset.names}")

@@ -1,17 +1,17 @@
 # -*- coding: utf-8 -*-
-# Copyright (c) Facebook, Inc. and its affiliates.
-
 import logging
 import numpy as np
 from collections import Counter
 import tqdm
-from fvcore.nn import flop_count_table  # can also try flop_count_str
+from fvcore.nn import flop_count_table
 
-from detectron2.checkpoint import DetectionCheckpointer
-from detectron2.config import CfgNode, LazyConfig, get_cfg, instantiate
-from detectron2.data import build_detection_test_loader
-from detectron2.engine import default_argument_parser
-from detectron2.modeling import build_model
+from detectron2.checkpoint.detection_checkpoint import DetectionCheckpointer
+from detectron2.config.config import CfgNode, get_cfg
+from detectron2.config.instantiate import instantiate
+from detectron2.config.lazy import LazyConfig
+from detectron2.data.build import build_detection_test_loader
+from detectron2.engine.defaults import default_argument_parser
+from detectron2.modeling.meta_arch.build import build_model
 from detectron2.utils.analysis import (
     FlopCountAnalysis,
     activation_count_operators,
@@ -37,21 +37,30 @@ def setup(args):
     return cfg
 
 
-def do_flop(cfg):
+def _build_model(cfg):
+    return build_model(cfg) if isinstance(cfg, CfgNode) else instantiate(cfg.model)
+
+
+def _model_and_inputs(cfg):
+    """The model in evaluation mode with its weights, and args.num_inputs numbered test inputs."""
+    model = _build_model(cfg)
     if isinstance(cfg, CfgNode):
         data_loader = build_detection_test_loader(cfg, cfg.DATASETS.TEST[0])
-        model = build_model(cfg)
-        DetectionCheckpointer(model).load(cfg.MODEL.WEIGHTS)
+        weights = cfg.MODEL.WEIGHTS
     else:
         data_loader = instantiate(cfg.dataloader.test)
-        model = instantiate(cfg.model)
         model.to(cfg.train.device)
-        DetectionCheckpointer(model).load(cfg.train.init_checkpoint)
+        weights = cfg.train.init_checkpoint
+    DetectionCheckpointer(model).load(weights)
     model.eval()
+    return model, zip(tqdm.trange(args.num_inputs), data_loader)  # noqa
 
+
+def do_flop(cfg):
+    model, inputs = _model_and_inputs(cfg)
     counts = Counter()
     total_flops = []
-    for idx, data in zip(tqdm.trange(args.num_inputs), data_loader):  # noqa
+    for idx, data in inputs:
         flops = FlopCountAnalysis(model, data)
         if idx > 0:
             flops.unsupported_ops_warnings(False).uncalled_modules_warnings(False)
@@ -69,20 +78,10 @@ def do_flop(cfg):
 
 
 def do_activation(cfg):
-    if isinstance(cfg, CfgNode):
-        data_loader = build_detection_test_loader(cfg, cfg.DATASETS.TEST[0])
-        model = build_model(cfg)
-        DetectionCheckpointer(model).load(cfg.MODEL.WEIGHTS)
-    else:
-        data_loader = instantiate(cfg.dataloader.test)
-        model = instantiate(cfg.model)
-        model.to(cfg.train.device)
-        DetectionCheckpointer(model).load(cfg.train.init_checkpoint)
-    model.eval()
-
+    model, inputs = _model_and_inputs(cfg)
     counts = Counter()
     total_activations = []
-    for idx, data in zip(tqdm.trange(args.num_inputs), data_loader):  # noqa
+    for idx, data in inputs:
         count = activation_count_operators(model, data)
         counts += count
         total_activations.append(sum(count.values()))
@@ -98,19 +97,11 @@ def do_activation(cfg):
 
 
 def do_parameter(cfg):
-    if isinstance(cfg, CfgNode):
-        model = build_model(cfg)
-    else:
-        model = instantiate(cfg.model)
-    logger.info("Parameter Count:\n" + parameter_count_table(model, max_depth=5))
+    logger.info("Parameter Count:\n" + parameter_count_table(_build_model(cfg), max_depth=5))
 
 
 def do_structure(cfg):
-    if isinstance(cfg, CfgNode):
-        model = build_model(cfg)
-    else:
-        model = instantiate(cfg.model)
-    logger.info("Model Structure:\n" + str(model))
+    logger.info("Model Structure:\n" + str(_build_model(cfg)))
 
 
 def main() -> None:
@@ -150,14 +141,14 @@ $ ./analyze_model.py --num-inputs 100 --tasks flop \\
     assert args.num_gpus == 1
 
     cfg = setup(args)
-
+    tasks = {
+        "flop": do_flop,
+        "activation": do_activation,
+        "parameter": do_parameter,
+        "structure": do_structure,
+    }
     for task in args.tasks:
-        {
-            "flop": do_flop,
-            "activation": do_activation,
-            "parameter": do_parameter,
-            "structure": do_structure,
-        }[task](cfg)
+        tasks[task](cfg)
 
 
 if __name__ == "__main__":

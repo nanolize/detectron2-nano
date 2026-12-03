@@ -1,7 +1,4 @@
 # Copyright (c) Facebook, Inc. and its affiliates.
-
-# pyre-unsafe
-
 from torch import nn
 
 

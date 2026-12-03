@@ -1,11 +1,12 @@
-# Copyright (c) Facebook, Inc. and its affiliates.
 import collections
 from dataclasses import dataclass
 from typing import Callable, List, Optional, Tuple
 import torch
 from torch import nn
 
-from detectron2.structures import Boxes, Instances, ROIMasks
+from detectron2.structures.boxes import Boxes
+from detectron2.structures.instances import Instances
+from detectron2.structures.masks import ROIMasks
 from detectron2.utils.registry import _convert_target_to_string, locate
 
 from .torchscript_patch import patch_builtin_len
@@ -14,24 +15,9 @@ from .torchscript_patch import patch_builtin_len
 @dataclass
 class Schema:
     """
-    A Schema defines how to flatten a possibly hierarchical object into tuple of
-    primitive objects, so it can be used as inputs/outputs of PyTorch's tracing.
-
-    PyTorch does not support tracing a function that produces rich output
-    structures (e.g. dict, Instances, Boxes). To trace such a function, we
-    flatten the rich object into tuple of tensors, and return this tuple of tensors
-    instead. Meanwhile, we also need to know how to "rebuild" the original object
-    from the flattened results, so we can evaluate the flattened results.
-    A Schema defines how to flatten an object, and while flattening it, it records
-    necessary schemas so that the object can be rebuilt using the flattened outputs.
-
-    The flattened object and the schema object is returned by ``.flatten`` classmethod.
-    Then the original object can be rebuilt with the ``__call__`` method of schema.
-
-    A Schema is a dataclass that can be serialized easily.
+    `flat, schema = SchemaClass.flatten(obj)` gives the tuple of leaves of a nested object;
+    `schema(flat)` builds an object of the same structure from such a tuple.
     """
-
-    # inspired by FetchMapper in tensorflow/python/client/session.py
 
     @classmethod
     def flatten(cls, obj):
@@ -42,13 +28,11 @@ class Schema:
 
     @staticmethod
     def _concat(values):
-        ret = ()
-        sizes = []
+        joined = ()
         for v in values:
             assert isinstance(v, tuple), "Flattened results must be a tuple"
-            ret = ret + v
-            sizes.append(len(v))
-        return ret, sizes
+            joined += v
+        return joined, [len(v) for v in values]
 
     @staticmethod
     def _split(values, sizes):
@@ -57,32 +41,32 @@ class Schema:
             assert (
                 len(values) == expected_len
             ), f"Values has length {len(values)} but expect length {expected_len}."
-        ret = []
-        for k in range(len(sizes)):
-            begin, end = sum(sizes[:k]), sum(sizes[: k + 1])
-            ret.append(values[begin:end])
-        return ret
+        parts = []
+        start = 0
+        for size in sizes:
+            parts.append(values[start : start + size])
+            start += size
+        return parts
 
 
 @dataclass
 class ListSchema(Schema):
-    schemas: List[Schema]  # the schemas that define how to flatten each element in the list
-    sizes: List[int]  # the flattened length of each element
+    schemas: List[Schema]  # of the elements
+    sizes: List[int]  # number of leaves of each element
 
     def __call__(self, values):
-        values = self._split(values, self.sizes)
-        if len(values) != len(self.schemas):
+        parts = self._split(values, self.sizes)
+        if len(parts) != len(self.schemas):
             raise ValueError(
-                f"Values has length {len(values)} but schemas " f"has length {len(self.schemas)}!"
+                f"Values has length {len(parts)} but schemas " f"has length {len(self.schemas)}!"
             )
-        values = [m(v) for m, v in zip(self.schemas, values)]
-        return list(values)
+        return [schema(part) for schema, part in zip(self.schemas, parts)]
 
     @classmethod
     def flatten(cls, obj):
-        res = [flatten_to_tuple(k) for k in obj]
-        values, sizes = cls._concat([k[0] for k in res])
-        return values, cls([k[1] for k in res], sizes)
+        flat = [flatten_to_tuple(x) for x in obj]
+        values, sizes = cls._concat([values for values, _ in flat])
+        return values, cls([schema for _, schema in flat], sizes)
 
 
 @dataclass
@@ -103,45 +87,39 @@ class IdentitySchema(Schema):
 
 @dataclass
 class DictSchema(ListSchema):
-    keys: List[str]
+    keys: List[str]  # sorted
 
     def __call__(self, values):
-        values = super().__call__(values)
-        return dict(zip(self.keys, values))
+        return dict(zip(self.keys, super().__call__(values)))
 
     @classmethod
     def flatten(cls, obj):
-        for k in obj.keys():
-            if not isinstance(k, str):
-                raise KeyError("Only support flattening dictionaries if keys are str.")
+        if not all(isinstance(k, str) for k in obj.keys()):
+            raise KeyError("Only support flattening dictionaries if keys are str.")
         keys = sorted(obj.keys())
-        values = [obj[k] for k in keys]
-        ret, schema = ListSchema.flatten(values)
-        return ret, cls(schema.schemas, schema.sizes, keys)
+        values, schema = ListSchema.flatten([obj[k] for k in keys])
+        return values, cls(schema.schemas, schema.sizes, keys)
 
 
 @dataclass
 class InstancesSchema(DictSchema):
+    # the leaves of the fields are followed by the image size as a tensor
+
     def __call__(self, values):
-        image_size, fields = values[-1], values[:-1]
-        fields = super().__call__(fields)
-        return Instances(image_size, **fields)
+        return Instances(values[-1], **super().__call__(values[:-1]))
 
     @classmethod
     def flatten(cls, obj):
-        ret, schema = super().flatten(obj.get_fields())
+        values, schema = super().flatten(obj.get_fields())
         size = obj.image_size
         if not isinstance(size, torch.Tensor):
             size = torch.tensor(size)
-        return ret + (size,), schema
+        return values + (size,), schema
 
 
 @dataclass
 class TensorWrapSchema(Schema):
-    """
-    For classes that are simple wrapper of tensors, e.g.
-    Boxes, RotatedBoxes, BitMasks
-    """
+    """For classes built from one tensor, which they keep as `.tensor`."""
 
     class_name: str
 
@@ -153,74 +131,37 @@ class TensorWrapSchema(Schema):
         return (obj.tensor,), cls(_convert_target_to_string(type(obj)))
 
 
-# if more custom structures needed in the future, can allow
-# passing in extra schemas for custom types
 def flatten_to_tuple(obj):
     """
-    Flatten an object so it can be used for PyTorch tracing.
-    Also returns how to rebuild the original object from the flattened outputs.
-
-    Returns:
-        res (tuple): the flattened results that can be used as tracing outputs
-        schema: an object with a ``__call__`` method such that ``schema(res) == obj``.
-             It is a pure dataclass that can be serialized.
+    Flattens nested lists, tuples, str-keyed mappings, Instances, Boxes and ROIMasks;
+    anything else, strings included, is a leaf. Returns (tuple of leaves, Schema).
     """
-    schemas = [
-        ((str, bytes), IdentitySchema),
-        (list, ListSchema),
-        (tuple, TupleSchema),
-        (collections.abc.Mapping, DictSchema),
-        (Instances, InstancesSchema),
-        ((Boxes, ROIMasks), TensorWrapSchema),
-    ]
-    for klass, schema in schemas:
-        if isinstance(obj, klass):
-            F = schema
-            break
+    if isinstance(obj, (str, bytes)):
+        schema = IdentitySchema
+    elif isinstance(obj, list):
+        schema = ListSchema
+    elif isinstance(obj, tuple):
+        schema = TupleSchema
+    elif isinstance(obj, collections.abc.Mapping):
+        schema = DictSchema
+    elif isinstance(obj, Instances):
+        schema = InstancesSchema
+    elif isinstance(obj, (Boxes, ROIMasks)):
+        schema = TensorWrapSchema
     else:
-        F = IdentitySchema
-
-    return F.flatten(obj)
+        schema = IdentitySchema
+    return schema.flatten(obj)
 
 
 class TracingAdapter(nn.Module):
-    """
-    A model may take rich input/output format (e.g. dict or custom classes),
-    but `torch.jit.trace` requires tuple of tensors as input/output.
-    This adapter flattens input/output format of a model so it becomes traceable.
+    """Makes a model with nested inputs and outputs traceable: forward() works on tensors."""
 
-    It also records the necessary schema to rebuild model's inputs/outputs from flattened
-    inputs/outputs.
-
-    Example:
-    ::
-        outputs = model(inputs)   # inputs/outputs may be rich structure
-        adapter = TracingAdapter(model, inputs)
-
-        # can now trace the model, with adapter.flattened_inputs, or another
-        # tuple of tensors with the same length and meaning
-        traced = torch.jit.trace(adapter, adapter.flattened_inputs)
-
-        # traced model can only produce flattened outputs (tuple of tensors)
-        flattened_outputs = traced(*adapter.flattened_inputs)
-        # adapter knows the schema to convert it back (new_outputs == outputs)
-        new_outputs = adapter.outputs_schema(flattened_outputs)
-    """
-
+    # the flattened `inputs` of the constructor: the example inputs for tracing
     flattened_inputs: Tuple[torch.Tensor] = None
-    """
-    Flattened version of inputs given to this class's constructor.
-    """
-
+    # turns the arguments of forward() back into the structure of `inputs`
     inputs_schema: Schema = None
-    """
-    Schema of the inputs given to this class's constructor.
-    """
-
+    # turns the output of forward() back into the model's output; set by the first call
     outputs_schema: Schema = None
-    """
-    Schema of the output produced by calling the given model with inputs.
-    """
 
     def __init__(
         self,
@@ -230,21 +171,10 @@ class TracingAdapter(nn.Module):
         allow_non_tensor: bool = False,
     ):
         """
-        Args:
-            model: an nn.Module
-            inputs: An input argument or a tuple of input arguments used to call model.
-                After flattening, it has to only consist of tensors.
-            inference_func: a callable that takes (model, *inputs), calls the
-                model with inputs, and return outputs. By default it
-                is ``lambda model, *inputs: model(*inputs)``. Can be override
-                if you need to call the model differently.
-            allow_non_tensor: allow inputs/outputs to contain non-tensor objects.
-                This option will filter out non-tensor objects to make the
-                model traceable, but ``inputs_schema``/``outputs_schema`` cannot be
-                used anymore because inputs/outputs cannot be rebuilt from pure tensors.
-                This is useful when you're only interested in the single trace of
-                execution (e.g. for flop count), but not interested in
-                generalizing the traced graph to new inputs.
+        inputs: the model's argument, or the tuple of its arguments.
+        inference_func: called as inference_func(model, *inputs) instead of the model.
+        allow_non_tensor: accept non-tensor inputs and outputs. They become constants of the
+            trace: forward() then only takes the inputs given here, and there are no schemas.
         """
         super().__init__()
         if isinstance(model, (nn.parallel.distributed.DistributedDataParallel, nn.DataParallel)):
@@ -260,26 +190,21 @@ class TracingAdapter(nn.Module):
         self.inference_func = inference_func
 
         self.flattened_inputs, self.inputs_schema = flatten_to_tuple(inputs)
-
-        if all(isinstance(x, torch.Tensor) for x in self.flattened_inputs):
+        tensors = tuple(x for x in self.flattened_inputs if isinstance(x, torch.Tensor))
+        if len(tensors) == len(self.flattened_inputs):
             return
-        if self.allow_non_tensor:
-            self.flattened_inputs = tuple(
-                [x for x in self.flattened_inputs if isinstance(x, torch.Tensor)]
+        if not allow_non_tensor:
+            other = next(x for x in self.flattened_inputs if not isinstance(x, torch.Tensor))
+            raise ValueError(
+                "Inputs for tracing must only contain tensors. " f"Got a {type(other)} instead."
             )
-            self.inputs_schema = None
-        else:
-            for input in self.flattened_inputs:
-                if not isinstance(input, torch.Tensor):
-                    raise ValueError(
-                        "Inputs for tracing must only contain tensors. "
-                        f"Got a {type(input)} instead."
-                    )
+        self.flattened_inputs = tensors
+        self.inputs_schema = None
 
     def forward(self, *args: torch.Tensor):
         with torch.no_grad(), patch_builtin_len():
             if self.inputs_schema is not None:
-                inputs_orig_format = self.inputs_schema(args)
+                inputs = self.inputs_schema(args)
             else:
                 if len(args) != len(self.flattened_inputs) or any(
                     x is not y for x, y in zip(args, self.flattened_inputs)
@@ -289,24 +214,12 @@ class TracingAdapter(nn.Module):
                         " So it cannot generalize to other inputs and must be"
                         " traced with `.flattened_inputs`."
                     )
-                inputs_orig_format = self.inputs
+                inputs = self.inputs
 
-            outputs = self.inference_func(self.model, *inputs_orig_format)
-            flattened_outputs, schema = flatten_to_tuple(outputs)
-
-            flattened_output_tensors = tuple(
-                [x for x in flattened_outputs if isinstance(x, torch.Tensor)]
-            )
-            if len(flattened_output_tensors) < len(flattened_outputs):
-                if self.allow_non_tensor:
-                    flattened_outputs = flattened_output_tensors
-                    self.outputs_schema = None
-                else:
-                    raise ValueError(
-                        "Model cannot be traced because some model outputs "
-                        "cannot flatten to tensors."
-                    )
-            else:  # schema is valid
+            outputs = self.inference_func(self.model, *inputs)
+            flattened, schema = flatten_to_tuple(outputs)
+            tensors = tuple(x for x in flattened if isinstance(x, torch.Tensor))
+            if len(tensors) == len(flattened):
                 if self.outputs_schema is None:
                     self.outputs_schema = schema
                 else:
@@ -314,17 +227,21 @@ class TracingAdapter(nn.Module):
                         "Model should always return outputs with the same "
                         "structure so it can be traced!"
                     )
-            return flattened_outputs
+            elif self.allow_non_tensor:
+                flattened = tensors
+                self.outputs_schema = None
+            else:
+                raise ValueError(
+                    "Model cannot be traced because some model outputs "
+                    "cannot flatten to tensors."
+                )
+            return flattened
 
     def _create_wrapper(self, traced_model):
-        """
-        Return a function that has an input/output interface the same as the
-        original model, but it calls the given traced model under the hood.
-        """
+        """Returns a function with the wrapped model's inputs and outputs that runs the trace."""
 
         def forward(*args):
             flattened_inputs, _ = flatten_to_tuple(args)
-            flattened_outputs = traced_model(*flattened_inputs)
-            return self.outputs_schema(flattened_outputs)
+            return self.outputs_schema(traced_model(*flattened_inputs))
 
         return forward

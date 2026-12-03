@@ -1,7 +1,7 @@
-from detectron2.config import LazyCall as L
+from detectron2.config.lazy import LazyCall as L
 from detectron2.layers import ShapeSpec
 from detectron2.modeling.poolers import ROIPooler
-from detectron2.modeling.roi_heads import KRCNNConvDeconvUpsampleHead
+from detectron2.modeling.roi_heads.keypoint_head import KRCNNConvDeconvUpsampleHead
 
 from .mask_rcnn_fpn import model
 
@@ -24,10 +24,9 @@ model.roi_heads.update(
     ),
 )
 
-# Detectron1 uses 2000 proposals per-batch, but this option is per-image in detectron2.
-# 1000 proposals per-image is found to hurt box AP.
-# Therefore we increase it to 1500 per-image.
+# Detectron1 keeps 2000 proposals per batch; here the number is per image, where 1000
+# hurts box AP.
 model.proposal_generator.post_nms_topk = (1500, 1000)
 
-# Keypoint AP degrades (though box AP improves) when using plain L1 loss
+# With a plain L1 loss the keypoint AP drops (though the box AP improves).
 model.roi_heads.box_predictor.smooth_l1_beta = 0.5

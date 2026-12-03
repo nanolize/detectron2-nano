@@ -1,5 +1,4 @@
 #!/usr/bin/env python
-# Copyright (c) Facebook, Inc. and its affiliates.
 
 import glob
 import os
@@ -13,22 +12,22 @@ from torch.utils.cpp_extension import CUDA_HOME, CppExtension, CUDAExtension
 torch_ver = [int(x) for x in torch.__version__.split(".")[:2]]
 assert torch_ver >= [1, 8], "Requires PyTorch >= 1.8"
 
+ROOT = path.dirname(path.abspath(__file__))
+
 
 def get_version():
-    init_py_path = path.join(path.abspath(path.dirname(__file__)), "detectron2", "__init__.py")
-    init_py = open(init_py_path, "r").readlines()
+    init_py_path = path.join(ROOT, "detectron2", "__init__.py")
+    with open(init_py_path, "r") as f:
+        init_py = f.readlines()
     version_line = [l.strip() for l in init_py if l.startswith("__version__")][0]
     version = version_line.split("=")[-1].strip().strip("'\"")
 
-    # The following is used to build release packages.
-    # Users should never use it.
-    suffix = os.getenv("D2_VERSION_SUFFIX", "")
-    version = version + suffix
+    # The two variables below are for building release packages only.
+    version += os.getenv("D2_VERSION_SUFFIX", "")
     if os.getenv("BUILD_NIGHTLY", "0") == "1":
         from datetime import datetime
 
-        date_str = datetime.today().strftime("%y%m%d")
-        version = version + ".dev" + date_str
+        version += ".dev" + datetime.today().strftime("%y%m%d")
 
         new_init_py = [l for l in init_py if not l.startswith("__version__")]
         new_init_py.append('__version__ = "{}"\n'.format(version))
@@ -38,28 +37,21 @@ def get_version():
 
 
 def get_extensions():
-    this_dir = path.dirname(path.abspath(__file__))
-    extensions_dir = path.join(this_dir, "detectron2", "layers", "csrc")
+    extensions_dir = path.join(ROOT, "detectron2", "layers", "csrc")
 
-    main_source = path.join(extensions_dir, "vision.cpp")
-    sources = glob.glob(path.join(extensions_dir, "**", "*.cpp"))
-
-    from torch.utils.cpp_extension import ROCM_HOME
-
-    is_rocm_pytorch = (
-        True if ((torch.version.hip is not None) and (ROCM_HOME is not None)) else False
-    )
-    if is_rocm_pytorch:
-        assert torch_ver >= [1, 8], "ROCM support requires PyTorch >= 1.8!"
-
-    # common code between cuda and rocm platforms, for hipify version [1,0,0] and later.
+    sources = [path.join(extensions_dir, "vision.cpp")]
+    sources += glob.glob(path.join(extensions_dir, "**", "*.cpp"))
     source_cuda = glob.glob(path.join(extensions_dir, "**", "*.cu")) + glob.glob(
         path.join(extensions_dir, "*.cu")
     )
-    sources = [main_source] + sources
+
+    from torch.utils.cpp_extension import ROCM_HOME
+
+    is_rocm_pytorch = torch.version.hip is not None and ROCM_HOME is not None
+    if is_rocm_pytorch:
+        assert torch_ver >= [1, 8], "ROCM support requires PyTorch >= 1.8!"
 
     extension = CppExtension
-
     extra_compile_args = {"cxx": []}
     define_macros = []
 
@@ -87,40 +79,31 @@ def get_extensions():
             extra_compile_args["nvcc"].extend(nvcc_flags_env.split(" "))
 
         if torch_ver < [1, 7]:
-            # supported by https://github.com/pytorch/pytorch/pull/43931
             CC = os.environ.get("CC", None)
             if CC is not None:
                 extra_compile_args["nvcc"].append("-ccbin={}".format(CC))
 
-    include_dirs = [extensions_dir]
-
-    ext_modules = [
+    return [
         extension(
             "detectron2._C",
             sources,
-            include_dirs=include_dirs,
+            include_dirs=[extensions_dir],
             define_macros=define_macros,
             extra_compile_args=extra_compile_args,
         )
     ]
 
-    return ext_modules
-
 
 def get_model_zoo_configs() -> List[str]:
     """
-    Return a list of configs to include in package for model zoo. Copy over these configs inside
-    detectron2/model_zoo.
+    Links (or copies, where symlinks fail) configs/ into detectron2/model_zoo and returns
+    the config files to package.
     """
+    real_root = path.dirname(path.realpath(__file__))
+    source_configs_dir = path.join(real_root, "configs")
+    destination = path.join(real_root, "detectron2", "model_zoo", "configs")
 
-    # Use absolute paths while symlinking.
-    source_configs_dir = path.join(path.dirname(path.realpath(__file__)), "configs")
-    destination = path.join(
-        path.dirname(path.realpath(__file__)), "detectron2", "model_zoo", "configs"
-    )
-    # Symlink the config directory inside package to have a cleaner pip install.
-
-    # Remove stale symlink/directory from a previous build.
+    # A link or directory of a previous build is replaced.
     if path.exists(source_configs_dir):
         if path.islink(destination):
             os.unlink(destination)
@@ -131,17 +114,14 @@ def get_model_zoo_configs() -> List[str]:
         try:
             os.symlink(source_configs_dir, destination)
         except OSError:
-            # Fall back to copying if symlink fails: ex. on Windows.
             shutil.copytree(source_configs_dir, destination)
 
-    config_paths = glob.glob("configs/**/*.yaml", recursive=True) + glob.glob(
+    return glob.glob("configs/**/*.yaml", recursive=True) + glob.glob(
         "configs/**/*.py", recursive=True
     )
-    return config_paths
 
 
-# For projects that are relative small and provide features that are very close
-# to detectron2's core functionalities, we install them under detectron2.projects
+# Small projects close to the core are installed under detectron2.projects.
 PROJECTS = {
     "detectron2.projects.point_rend": "projects/PointRend/point_rend",
     "detectron2.projects.deeplab": "projects/DeepLab/deeplab",
@@ -160,52 +140,36 @@ setup(
     package_data={"detectron2.model_zoo": get_model_zoo_configs()},
     python_requires=">=3.7",
     install_requires=[
-        # These dependencies are not pure-python.
-        # In general, avoid adding dependencies that are not pure-python because they are not
-        # guaranteed to be installable by `pip install` on all platforms.
-        "Pillow>=7.1",  # or use pillow-simd for better performance
-        "matplotlib",  # TODO move it to optional after we add opencv visualization
-        "pycocotools>=2.0.2",  # corresponds to https://github.com/ppwwyyxx/cocoapi
-        # Do not add opencv here. Just like pytorch, user should install
-        # opencv themselves, preferrably by OS's package manager, or by
-        # choosing the proper pypi package name at https://github.com/skvark/opencv-python
-        # Also, avoid adding dependencies that transitively depend on pytorch or opencv.
-        # ------------------------------------------------------------
-        # The following are pure-python dependencies that should be easily installable.
-        # But still be careful when adding more: fewer people are able to use the software
-        # with every new dependency added.
+        # Not pure python; opencv is left to the user to install, like pytorch.
+        "Pillow>=7.1",
+        "matplotlib",
+        "pycocotools>=2.0.2",
+        # Pure python.
         "termcolor>=1.1",
         "yacs>=0.1.8",
         "tabulate",
         "cloudpickle",
         "tqdm>4.29.0",
         "tensorboard",
-        # Lock version of fvcore/iopath because they may have breaking changes
-        # NOTE: when updating fvcore/iopath version, make sure fvcore depends
-        # on compatible version of iopath.
-        "fvcore>=0.1.5,<0.1.6",  # required like this to make it pip installable
+        # fvcore and iopath are pinned because of breaking changes; keep them compatible.
+        "fvcore>=0.1.5,<0.1.6",
         "iopath>=0.1.7,<0.1.10",
         "dataclasses; python_version<'3.7'",
         "omegaconf>=2.1,<2.4",
         "hydra-core>=1.1",
         "black",
         "packaging",
-        # NOTE: When adding new dependencies, if it is required at import time (in addition
-        # to runtime), it probably needs to appear in docs/requirements.txt, or as a mock
-        # in docs/conf.py
     ],
     extras_require={
-        # optional dependencies, required by some features
         "all": [
             "fairscale",
-            "timm",  # Used by a few ViT models.
+            "timm",
             "scipy>1.5.1",
             "shapely",
             "pygments>=2.2",
             "psutil",
             "panopticapi @ https://github.com/cocodataset/panopticapi/archive/master.zip",
         ],
-        # dev dependencies. Install them by `pip install 'detectron2[dev]'`
         "dev": [
             "flake8==3.8.1",
             "isort==4.3.21",

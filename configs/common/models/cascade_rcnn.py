@@ -1,12 +1,14 @@
-from detectron2.config import LazyCall as L
+from detectron2.config.lazy import LazyCall as L
 from detectron2.layers import ShapeSpec
 from detectron2.modeling.box_regression import Box2BoxTransform
 from detectron2.modeling.matcher import Matcher
-from detectron2.modeling.roi_heads import FastRCNNOutputLayers, FastRCNNConvFCHead, CascadeROIHeads
+from detectron2.modeling.roi_heads.fast_rcnn import FastRCNNOutputLayers
+from detectron2.modeling.roi_heads.box_head import FastRCNNConvFCHead
+from detectron2.modeling.roi_heads import CascadeROIHeads
 
 from .mask_rcnn_fpn import model
 
-# arguments that don't exist for Cascade R-CNN
+# Cascade R-CNN takes one of each per stage instead.
 [model.roi_heads.pop(k) for k in ["box_head", "box_predictor", "proposal_matcher"]]
 
 model.roi_heads.update(

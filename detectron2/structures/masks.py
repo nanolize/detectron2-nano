@@ -1,5 +1,3 @@
-# Copyright (c) Facebook, Inc. and its affiliates.
-import copy
 import itertools
 import numpy as np
 from typing import Any, Iterator, List, Union
@@ -14,91 +12,44 @@ from .boxes import Boxes
 
 
 def polygon_area(x, y):
-    # Using the shoelace formula
-    # https://stackoverflow.com/questions/24467972/calculate-area-of-polygon-given-x-y-coordinates
+    # The shoelace formula.
     return 0.5 * np.abs(np.dot(x, np.roll(y, 1)) - np.dot(y, np.roll(x, 1)))
 
 
 def polygons_to_bitmask(polygons: List[np.ndarray], height: int, width: int) -> np.ndarray:
-    """
-    Args:
-        polygons (list[ndarray]): each array has shape (Nx2,)
-        height, width (int)
-
-    Returns:
-        ndarray: a bool mask of shape (height, width)
-    """
+    """polygons: arrays [x0, y0, x1, y1, ...]. Returns a bool mask of shape (height, width)."""
     if len(polygons) == 0:
-        # COCOAPI does not support empty polygons
+        # The COCO API cannot rasterize an empty list.
         return np.zeros((height, width)).astype(bool)
     rles = mask_util.frPyObjects(polygons, height, width)
-    rle = mask_util.merge(rles)
-    return mask_util.decode(rle).astype(bool)
+    return mask_util.decode(mask_util.merge(rles)).astype(bool)
 
 
 def rasterize_polygons_within_box(
     polygons: List[np.ndarray], box: np.ndarray, mask_size: int
 ) -> torch.Tensor:
     """
-    Rasterize the polygons into a mask image and
-    crop the mask content in the given box.
-    The cropped mask is resized to (mask_size, mask_size).
-
-    This function is used when generating training targets for mask head in Mask R-CNN.
-    Given original ground-truth masks for an image, new ground-truth mask
-    training targets in the size of `mask_size x mask_size`
-    must be provided for each predicted box. This function will be called to
-    produce such targets.
-
-    Args:
-        polygons (list[ndarray[float]]): a list of polygons, which represents an instance.
-        box: 4-element numpy array
-        mask_size (int):
-
-    Returns:
-        Tensor: BoolTensor of shape (mask_size, mask_size)
+    Rasterizes the polygons of one instance, cropped to `box` (4 XYXY numbers), into a bool
+    tensor (mask_size, mask_size).
     """
-    # 1. Shift the polygons w.r.t the boxes
     w, h = box[2] - box[0], box[3] - box[1]
+    # max(): a degenerate box must not give a huge scale.
+    scale = [mask_size / max(w, 0.1), mask_size / max(h, 0.1)]
+    polygons = [((p.reshape(-1, 2) - box[:2]) * scale).reshape(-1) for p in polygons]
+    return torch.from_numpy(polygons_to_bitmask(polygons, mask_size, mask_size))
 
-    polygons = copy.deepcopy(polygons)
-    for p in polygons:
-        p[0::2] = p[0::2] - box[0]
-        p[1::2] = p[1::2] - box[1]
 
-    # 2. Rescale the polygons to the new box size
-    # max() to avoid division by small number
-    ratio_h = mask_size / max(h, 0.1)
-    ratio_w = mask_size / max(w, 0.1)
-
-    if ratio_h == ratio_w:
-        for p in polygons:
-            p *= ratio_h
-    else:
-        for p in polygons:
-            p[0::2] *= ratio_w
-            p[1::2] *= ratio_h
-
-    # 3. Rasterize the polygons with coco api
-    mask = polygons_to_bitmask(polygons, mask_size, mask_size)
-    mask = torch.from_numpy(mask)
-    return mask
+def _extent(occupied: torch.Tensor):
+    """The first and one past the last True index of each row of a bool (N, L) tensor."""
+    occupied = occupied.to(torch.uint8)
+    first = occupied.argmax(dim=1)
+    return first, occupied.shape[1] - occupied.flip(1).argmax(dim=1)
 
 
 class BitMasks:
-    """
-    This class stores the segmentation masks for all objects in one image, in
-    the form of bitmaps.
-
-    Attributes:
-        tensor: bool Tensor of N,H,W, representing N instances in the image.
-    """
+    """The masks of the N instances of one image as a bool tensor (N, H, W) in `tensor`."""
 
     def __init__(self, tensor: Union[torch.Tensor, np.ndarray]):
-        """
-        Args:
-            tensor: bool Tensor of N,H,W, representing N instances in the image.
-        """
         if isinstance(tensor, torch.Tensor):
             tensor = tensor.to(torch.bool)
         else:
@@ -117,20 +68,7 @@ class BitMasks:
 
     @torch.jit.unused
     def __getitem__(self, item: Union[int, slice, torch.BoolTensor]) -> "BitMasks":
-        """
-        Returns:
-            BitMasks: Create a new :class:`BitMasks` by indexing.
-
-        The following usage are allowed:
-
-        1. `new_masks = masks[3]`: return a `BitMasks` which contains only one mask.
-        2. `new_masks = masks[2:10]`: return a slice of masks.
-        3. `new_masks = masks[vector]`, where vector is a torch.BoolTensor
-           with `length = len(masks)`. Nonzero elements in the vector will be selected.
-
-        Note that the returned object might share storage with this object,
-        subject to Pytorch's indexing semantics.
-        """
+        """Indexes the masks: an int (keeps one), a slice or a bool vector."""
         if isinstance(item, int):
             return BitMasks(self.tensor[item].unsqueeze(0))
         m = self.tensor[item]
@@ -145,21 +83,12 @@ class BitMasks:
 
     @torch.jit.unused
     def __repr__(self) -> str:
-        s = self.__class__.__name__ + "("
-        s += "num_instances={})".format(len(self.tensor))
-        return s
+        return f"{self.__class__.__name__}(num_instances={len(self.tensor)})"
 
     def __len__(self) -> int:
         return self.tensor.shape[0]
 
     def nonempty(self) -> torch.Tensor:
-        """
-        Find masks that are non-empty.
-
-        Returns:
-            Tensor: a BoolTensor which represents
-                whether each mask is empty (False) or non-empty (True).
-        """
         return self.tensor.flatten(1).any(dim=1)
 
     @staticmethod
@@ -168,149 +97,86 @@ class BitMasks:
         height: int,
         width: int,
     ) -> "BitMasks":
-        """
-        Args:
-            polygon_masks (list[list[ndarray]] or PolygonMasks)
-            height, width (int)
-        """
         if isinstance(polygon_masks, PolygonMasks):
             polygon_masks = polygon_masks.polygons
         masks = [polygons_to_bitmask(p, height, width) for p in polygon_masks]
         if len(masks):
             return BitMasks(torch.stack([torch.from_numpy(x) for x in masks]))
-        else:
-            return BitMasks(torch.empty(0, height, width, dtype=torch.bool))
+        return BitMasks(torch.empty(0, height, width, dtype=torch.bool))
 
     @staticmethod
     def from_roi_masks(roi_masks: "ROIMasks", height: int, width: int) -> "BitMasks":
-        """
-        Args:
-            roi_masks:
-            height, width (int):
-        """
         return roi_masks.to_bitmasks(height, width)
 
     def crop_and_resize(self, boxes: torch.Tensor, mask_size: int) -> torch.Tensor:
         """
-        Crop each bitmask by the given box, and resize results to (mask_size, mask_size).
-        This can be used to prepare training targets for Mask R-CNN.
-        It has less reconstruction error compared to rasterization with polygons.
-        However we observe no difference in accuracy,
-        but BitMasks requires more memory to store all the masks.
-
-        Args:
-            boxes (Tensor): Nx4 tensor storing the boxes for each mask
-            mask_size (int): the size of the rasterized mask.
-
-        Returns:
-            Tensor:
-                A bool tensor of shape (N, mask_size, mask_size), where
-                N is the number of predicted boxes for this image.
+        Crops each mask by its box (Nx4) and resizes it: bool (N, mask_size, mask_size), e.g.
+        as Mask R-CNN training targets.
         """
         assert len(boxes) == len(self), "{} != {}".format(len(boxes), len(self))
         device = self.tensor.device
 
         batch_inds = torch.arange(len(boxes), device=device).to(dtype=boxes.dtype)[:, None]
-        rois = torch.cat([batch_inds, boxes], dim=1)  # Nx5
+        rois = torch.cat([batch_inds, boxes], dim=1).to(device=device)  # Nx5
 
         bit_masks = self.tensor.to(dtype=torch.float32)
-        rois = rois.to(device=device)
-        output = (
-            ROIAlign((mask_size, mask_size), 1.0, 0, aligned=True)
-            .forward(bit_masks[:, None, :, :], rois)
-            .squeeze(1)
+        output = ROIAlign((mask_size, mask_size), 1.0, 0, aligned=True).forward(
+            bit_masks[:, None, :, :], rois
         )
-        output = output >= 0.5
-        return output
+        return output.squeeze(1) >= 0.5
 
     def get_bounding_boxes(self) -> Boxes:
-        """
-        Returns:
-            Boxes: tight bounding boxes around bitmasks.
-            If a mask is empty, it's bounding box will be all zero.
-        """
+        """Tight boxes around the masks, on the CPU; all zeros for an empty mask."""
         boxes = torch.zeros(self.tensor.shape[0], 4, dtype=torch.float32)
-        x_any = torch.any(self.tensor, dim=1)
-        y_any = torch.any(self.tensor, dim=2)
-        for idx in range(self.tensor.shape[0]):
-            x = torch.where(x_any[idx, :])[0]
-            y = torch.where(y_any[idx, :])[0]
-            if len(x) > 0 and len(y) > 0:
-                boxes[idx, :] = torch.as_tensor(
-                    [x[0], y[0], x[-1] + 1, y[-1] + 1], dtype=torch.float32
-                )
+        if self.tensor.numel() == 0:
+            return Boxes(boxes)
+
+        x0, x1 = _extent(torch.any(self.tensor, dim=1))
+        y0, y1 = _extent(torch.any(self.tensor, dim=2))
+        nonempty = self.nonempty().cpu()
+        boxes[nonempty] = torch.stack([x0, y0, x1, y1], dim=1).to(boxes)[nonempty]
         return Boxes(boxes)
 
     @staticmethod
     def cat(bitmasks_list: List["BitMasks"]) -> "BitMasks":
-        """
-        Concatenates a list of BitMasks into a single BitMasks
-
-        Arguments:
-            bitmasks_list (list[BitMasks])
-
-        Returns:
-            BitMasks: the concatenated BitMasks
-        """
         assert isinstance(bitmasks_list, (list, tuple))
         assert len(bitmasks_list) > 0
         assert all(isinstance(bitmask, BitMasks) for bitmask in bitmasks_list)
 
-        cat_bitmasks = type(bitmasks_list[0])(torch.cat([bm.tensor for bm in bitmasks_list], dim=0))
-        return cat_bitmasks
+        return type(bitmasks_list[0])(torch.cat([bm.tensor for bm in bitmasks_list], dim=0))
 
 
 class PolygonMasks:
     """
-    This class stores the segmentation masks for all objects in one image, in the form of polygons.
-
-    Attributes:
-        polygons: list[list[ndarray]]. Each ndarray is a float64 vector representing a polygon.
+    The masks of the instances of one image as polygons, always on the CPU: `polygons` is a
+    list[list[ndarray]], per instance its polygons, each a float64 vector
+    [x0, y0, x1, y1, ..., xn, yn] (n >= 3).
     """
 
     def __init__(self, polygons: List[List[Union[torch.Tensor, np.ndarray]]]):
-        """
-        Arguments:
-            polygons (list[list[np.ndarray]]): The first
-                level of the list correspond to individual instances,
-                the second level to all the polygons that compose the
-                instance, and the third level to the polygon coordinates.
-                The third level array should have the format of
-                [x0, y0, x1, y1, ..., xn, yn] (n >= 3).
-        """
         if not isinstance(polygons, list):
             raise ValueError(
                 "Cannot create PolygonMasks: Expect a list of list of polygons per image. "
                 "Got '{}' instead.".format(type(polygons))
             )
 
-        def _make_array(t: Union[torch.Tensor, np.ndarray]) -> np.ndarray:
-            # Use float64 for higher precision, because why not?
-            # Always put polygons on CPU (self.to is a no-op) since they
-            # are supposed to be small tensors.
-            # May need to change this assumption if GPU placement becomes useful
+        def to_array(t: Union[torch.Tensor, np.ndarray]) -> np.ndarray:
             if isinstance(t, torch.Tensor):
                 t = t.cpu().numpy()
             return np.asarray(t).astype("float64")
 
-        def process_polygons(
-            polygons_per_instance: List[Union[torch.Tensor, np.ndarray]],
-        ) -> List[np.ndarray]:
+        self.polygons: List[List[np.ndarray]] = []
+        for polygons_per_instance in polygons:
             if not isinstance(polygons_per_instance, list):
                 raise ValueError(
                     "Cannot create polygons: Expect a list of polygons per instance. "
                     "Got '{}' instead.".format(type(polygons_per_instance))
                 )
-            # transform each polygon to a numpy array
-            polygons_per_instance = [_make_array(p) for p in polygons_per_instance]
-            for polygon in polygons_per_instance:
+            arrays = [to_array(p) for p in polygons_per_instance]
+            for polygon in arrays:
                 if len(polygon) % 2 != 0 or len(polygon) < 6:
                     raise ValueError(f"Cannot create a polygon from {len(polygon)} coordinates.")
-            return polygons_per_instance
-
-        self.polygons: List[List[np.ndarray]] = [
-            process_polygons(polygons_per_instance) for polygons_per_instance in polygons
-        ]
+            self.polygons.append(arrays)
 
     def to(self, *args: Any, **kwargs: Any) -> "PolygonMasks":
         return self
@@ -320,163 +186,98 @@ class PolygonMasks:
         return torch.device("cpu")
 
     def get_bounding_boxes(self) -> Boxes:
-        """
-        Returns:
-            Boxes: tight bounding boxes around polygon masks.
-        """
+        """Tight boxes around the polygons; their maxima are never below 0."""
         boxes = torch.zeros(len(self.polygons), 4, dtype=torch.float32)
-        for idx, polygons_per_instance in enumerate(self.polygons):
-            minxy = torch.as_tensor([float("inf"), float("inf")], dtype=torch.float32)
-            maxxy = torch.zeros(2, dtype=torch.float32)
-            for polygon in polygons_per_instance:
-                coords = torch.from_numpy(polygon).view(-1, 2).to(dtype=torch.float32)
-                minxy = torch.min(minxy, torch.min(coords, dim=0).values)
-                maxxy = torch.max(maxxy, torch.max(coords, dim=0).values)
-            boxes[idx, :2] = minxy
-            boxes[idx, 2:] = maxxy
+        for box, polygons_per_instance in zip(boxes, self.polygons):
+            if len(polygons_per_instance) == 0:
+                box[:2] = float("inf")
+                continue
+            coords = torch.from_numpy(np.concatenate(polygons_per_instance)).view(-1, 2)
+            coords = coords.to(dtype=torch.float32)
+            box[:2] = coords.min(dim=0).values
+            box[2:] = coords.max(dim=0).values.clamp(min=0)
         return Boxes(boxes)
 
     def nonempty(self) -> torch.Tensor:
-        """
-        Find masks that are non-empty.
-
-        Returns:
-            Tensor:
-                a BoolTensor which represents whether each mask is empty (False) or not (True).
-        """
-        keep = [1 if len(polygon) > 0 else 0 for polygon in self.polygons]
+        """Whether each instance has any polygon."""
+        keep = [len(polygon) > 0 for polygon in self.polygons]
         return torch.from_numpy(np.asarray(keep, dtype=bool))
 
     def __getitem__(self, item: Union[int, slice, List[int], torch.BoolTensor]) -> "PolygonMasks":
         """
-        Support indexing over the instances and return a `PolygonMasks` object.
-        `item` can be:
-
-        1. An integer. It will return an object with only one instance.
-        2. A slice. It will return an object with the selected instances.
-        3. A list[int]. It will return an object with the selected instances,
-           correpsonding to the indices in the list.
-        4. A vector mask of type BoolTensor, whose length is num_instances.
-           It will return an object with the instances whose mask is nonzero.
+        Indexes the instances: an int (keeps one), a slice, a list of indices, an index
+        tensor or a bool mask.
         """
         if isinstance(item, int):
             selected_polygons = [self.polygons[item]]
         elif isinstance(item, slice):
             selected_polygons = self.polygons[item]
-        elif isinstance(item, list):
-            selected_polygons = [self.polygons[i] for i in item]
-        elif isinstance(item, torch.Tensor):
-            # Polygons is a list, so we have to move the indices back to CPU.
-            if item.dtype == torch.bool:
-                assert item.dim() == 1, item.shape
-                item = item.nonzero().squeeze(1).cpu().numpy().tolist()
-            elif item.dtype in [torch.int32, torch.int64]:
+        elif isinstance(item, (list, torch.Tensor)):
+            if isinstance(item, torch.Tensor):
+                if item.dtype == torch.bool:
+                    assert item.dim() == 1, item.shape
+                    item = item.nonzero().squeeze(1)
+                elif item.dtype not in [torch.int32, torch.int64]:
+                    raise ValueError("Unsupported tensor dtype={} for indexing!".format(item.dtype))
                 item = item.cpu().numpy().tolist()
-            else:
-                raise ValueError("Unsupported tensor dtype={} for indexing!".format(item.dtype))
             selected_polygons = [self.polygons[i] for i in item]
         return PolygonMasks(selected_polygons)
 
     def __iter__(self) -> Iterator[List[np.ndarray]]:
-        """
-        Yields:
-            list[ndarray]: the polygons for one instance.
-            Each Tensor is a float64 vector representing a polygon.
-        """
         return iter(self.polygons)
 
     def __repr__(self) -> str:
-        s = self.__class__.__name__ + "("
-        s += "num_instances={})".format(len(self.polygons))
-        return s
+        return f"{self.__class__.__name__}(num_instances={len(self.polygons)})"
 
     def __len__(self) -> int:
         return len(self.polygons)
 
     def crop_and_resize(self, boxes: torch.Tensor, mask_size: int) -> torch.Tensor:
         """
-        Crop each mask by the given box, and resize results to (mask_size, mask_size).
-        This can be used to prepare training targets for Mask R-CNN.
-
-        Args:
-            boxes (Tensor): Nx4 tensor storing the boxes for each mask
-            mask_size (int): the size of the rasterized mask.
-
-        Returns:
-            Tensor: A bool tensor of shape (N, mask_size, mask_size), where
-            N is the number of predicted boxes for this image.
+        Rasterizes each mask within its box (Nx4): bool (N, mask_size, mask_size) on the
+        device of the boxes, e.g. as Mask R-CNN training targets.
         """
         assert len(boxes) == len(self), "{} != {}".format(len(boxes), len(self))
 
         device = boxes.device
-        # Put boxes on the CPU, as the polygon representation is not efficient GPU-wise
-        # (several small tensors for representing a single instance mask)
+        # The many small arrays of polygons are processed on the CPU.
         boxes = boxes.to(torch.device("cpu"))
 
         results = [
             rasterize_polygons_within_box(poly, box.numpy(), mask_size)
             for poly, box in zip(self.polygons, boxes)
         ]
-        """
-        poly: list[list[float]], the polygons for one instance
-        box: a tensor of shape (4,)
-        """
         if len(results) == 0:
             return torch.empty(0, mask_size, mask_size, dtype=torch.bool, device=device)
         return torch.stack(results, dim=0).to(device=device)
 
     def area(self):
-        """
-        Computes area of the mask.
-        Only works with Polygons, using the shoelace formula:
-        https://stackoverflow.com/questions/24467972/calculate-area-of-polygon-given-x-y-coordinates
-
-        Returns:
-            Tensor: a vector, area for each instance
-        """
-
-        area = []
-        for polygons_per_instance in self.polygons:
-            area_per_instance = 0
-            for p in polygons_per_instance:
-                area_per_instance += polygon_area(p[0::2], p[1::2])
-            area.append(area_per_instance)
-
-        return torch.tensor(area)
+        """The area of each instance: the sum of the areas of its polygons."""
+        return torch.tensor(
+            [
+                sum(polygon_area(p[0::2], p[1::2]) for p in polygons_per_instance)
+                for polygons_per_instance in self.polygons
+            ]
+        )
 
     @staticmethod
     def cat(polymasks_list: List["PolygonMasks"]) -> "PolygonMasks":
-        """
-        Concatenates a list of PolygonMasks into a single PolygonMasks
-
-        Arguments:
-            polymasks_list (list[PolygonMasks])
-
-        Returns:
-            PolygonMasks: the concatenated PolygonMasks
-        """
         assert isinstance(polymasks_list, (list, tuple))
         assert len(polymasks_list) > 0
         assert all(isinstance(polymask, PolygonMasks) for polymask in polymasks_list)
 
-        cat_polymasks = type(polymasks_list[0])(
+        return type(polymasks_list[0])(
             list(itertools.chain.from_iterable(pm.polygons for pm in polymasks_list))
         )
-        return cat_polymasks
 
 
 class ROIMasks:
     """
-    Represent masks by N smaller masks defined in some ROIs. Once ROI boxes are given,
-    full-image bitmask can be obtained by "pasting" the mask on the region defined
-    by the corresponding ROI box.
+    N masks (N, M, M), each defined within an ROI box; pasting them into their boxes gives
+    full-image bitmasks.
     """
 
     def __init__(self, tensor: torch.Tensor):
-        """
-        Args:
-            tensor: (N, M, M) mask tensor that defines the mask within each ROI.
-        """
         if tensor.dim() != 3:
             raise ValueError("ROIMasks must take a masks of 3 dimension.")
         self.tensor = tensor
@@ -492,19 +293,7 @@ class ROIMasks:
         return self.tensor.shape[0]
 
     def __getitem__(self, item) -> "ROIMasks":
-        """
-        Returns:
-            ROIMasks: Create a new :class:`ROIMasks` by indexing.
-
-        The following usage are allowed:
-
-        1. `new_masks = masks[2:10]`: return a slice of masks.
-        2. `new_masks = masks[vector]`, where vector is a torch.BoolTensor
-           with `length = len(masks)`. Nonzero elements in the vector will be selected.
-
-        Note that the returned object might share storage with this object,
-        subject to Pytorch's indexing semantics.
-        """
+        """Indexes with a slice or a bool vector; the result has to stay 3D."""
         t = self.tensor[item]
         if t.dim() != 3:
             raise ValueError(
@@ -514,9 +303,7 @@ class ROIMasks:
 
     @torch.jit.unused
     def __repr__(self) -> str:
-        s = self.__class__.__name__ + "("
-        s += "num_instances={})".format(len(self.tensor))
-        return s
+        return f"{self.__class__.__name__}(num_instances={len(self.tensor)})"
 
     @torch.jit.unused
     def to_bitmasks(self, boxes: torch.Tensor, height, width, threshold=0.5):
@@ -528,12 +315,11 @@ class ROIMasks:
             _paste_masks_tensor_shape,
         )
 
-        if torch.jit.is_tracing():
-            if isinstance(height, torch.Tensor):
-                paste_func = _paste_masks_tensor_shape
-            else:
-                paste_func = paste_masks_in_image
-        else:
+        if not torch.jit.is_tracing():
             paste_func = retry_if_cuda_oom(paste_masks_in_image)
+        elif isinstance(height, torch.Tensor):
+            paste_func = _paste_masks_tensor_shape
+        else:
+            paste_func = paste_masks_in_image
         bitmasks = paste_func(self.tensor, boxes.tensor, (height, width), threshold=threshold)
         return BitMasks(bitmasks)

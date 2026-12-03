@@ -1,5 +1,3 @@
-# Copyright (c) Facebook, Inc. and its affiliates.
-
 from copy import deepcopy
 import fvcore.nn.weight_init as weight_init
 import torch
@@ -12,9 +10,7 @@ from .wrappers import Conv2d
 
 
 class ASPP(nn.Module):
-    """
-    Atrous Spatial Pyramid Pooling (ASPP).
-    """
+    """Atrous Spatial Pyramid Pooling (ASPP)."""
 
     def __init__(
         self,
@@ -30,47 +26,31 @@ class ASPP(nn.Module):
     ):
         """
         Args:
-            in_channels (int): number of input channels for ASPP.
-            out_channels (int): number of output channels.
-            dilations (list): a list of 3 dilations in ASPP.
-            norm (str or callable): normalization for all conv layers.
-                See :func:`layers.get_norm` for supported format. norm is
-                applied to all conv layers except the conv following
-                global average pooling.
-            activation (callable): activation function.
-            pool_kernel_size (tuple, list): the average pooling size (kh, kw)
-                for image pooling layer in ASPP. If set to None, it always
-                performs global average pooling. If not None, it must be
-                divisible by the shape of inputs in forward(). It is recommended
-                to use a fixed input feature size in training, and set this
-                option to match this size, so that it performs global average
-                pooling in training, and the size of the pooling window stays
-                consistent in inference.
-            dropout (float): apply dropout on the output of ASPP. It is used in
-                the official DeepLab implementation with a rate of 0.1:
-                https://github.com/tensorflow/models/blob/21b73d22f3ed05b650e85ac50849408dd36de32e/research/deeplab/model.py#L532  # noqa
-            use_depthwise_separable_conv (bool): use DepthwiseSeparableConv2d
-                for 3x3 convs in ASPP, proposed in :paper:`DeepLabV3+`.
+            dilations (list): the 3 dilations of the atrous convolutions.
+            norm (str or callable): see get_norm; not applied after the image pooling.
+            pool_kernel_size (tuple, list): (kh, kw) of the average pooling of the image pooling
+                branch, which has to divide the input size of forward(). None pools globally.
+            use_depthwise_separable_conv (bool): for the 3x3 convolutions.
         """
-        super(ASPP, self).__init__()
+        super().__init__()
         assert len(dilations) == 3, "ASPP expects 3 dilations, got {}".format(len(dilations))
         self.pool_kernel_size = pool_kernel_size
         self.dropout = dropout
         use_bias = norm == ""
-        self.convs = nn.ModuleList()
-        # conv 1x1
-        self.convs.append(
-            Conv2d(
-                in_channels,
+
+        def conv(channels, **kwargs):
+            layer = Conv2d(
+                channels,
                 out_channels,
-                kernel_size=1,
                 bias=use_bias,
                 norm=get_norm(norm, out_channels),
                 activation=deepcopy(activation),
+                **kwargs,
             )
-        )
-        weight_init.c2_xavier_fill(self.convs[-1])
-        # atrous convs
+            weight_init.c2_xavier_fill(layer)
+            return layer
+
+        self.convs = nn.ModuleList([conv(in_channels, kernel_size=1)])
         for dilation in dilations:
             if use_depthwise_separable_conv:
                 self.convs.append(
@@ -88,43 +68,18 @@ class ASPP(nn.Module):
                 )
             else:
                 self.convs.append(
-                    Conv2d(
-                        in_channels,
-                        out_channels,
-                        kernel_size=3,
-                        padding=dilation,
-                        dilation=dilation,
-                        bias=use_bias,
-                        norm=get_norm(norm, out_channels),
-                        activation=deepcopy(activation),
-                    )
+                    conv(in_channels, kernel_size=3, padding=dilation, dilation=dilation)
                 )
-                weight_init.c2_xavier_fill(self.convs[-1])
-        # image pooling
-        # We do not add BatchNorm because the spatial resolution is 1x1,
-        # the original TF implementation has BatchNorm.
+        # No norm in the image pooling branch: its resolution is 1x1 with global pooling.
         if pool_kernel_size is None:
-            image_pooling = nn.Sequential(
-                nn.AdaptiveAvgPool2d(1),
-                Conv2d(in_channels, out_channels, 1, bias=True, activation=deepcopy(activation)),
-            )
+            pool = nn.AdaptiveAvgPool2d(1)
         else:
-            image_pooling = nn.Sequential(
-                nn.AvgPool2d(kernel_size=pool_kernel_size, stride=1),
-                Conv2d(in_channels, out_channels, 1, bias=True, activation=deepcopy(activation)),
-            )
-        weight_init.c2_xavier_fill(image_pooling[1])
-        self.convs.append(image_pooling)
+            pool = nn.AvgPool2d(kernel_size=pool_kernel_size, stride=1)
+        pooled_conv = Conv2d(in_channels, out_channels, 1, bias=True, activation=deepcopy(activation))
+        weight_init.c2_xavier_fill(pooled_conv)
+        self.convs.append(nn.Sequential(pool, pooled_conv))
 
-        self.project = Conv2d(
-            5 * out_channels,
-            out_channels,
-            kernel_size=1,
-            bias=use_bias,
-            norm=get_norm(norm, out_channels),
-            activation=deepcopy(activation),
-        )
-        weight_init.c2_xavier_fill(self.project)
+        self.project = conv(5 * out_channels, kernel_size=1)
 
     def forward(self, x):
         size = x.shape[-2:]
@@ -134,11 +89,9 @@ class ASPP(nn.Module):
                     "`pool_kernel_size` must be divisible by the shape of inputs. "
                     "Input size: {} `pool_kernel_size`: {}".format(size, self.pool_kernel_size)
                 )
-        res = []
-        for conv in self.convs:
-            res.append(conv(x))
+        res = [conv(x) for conv in self.convs]
         res[-1] = F.interpolate(res[-1], size=size, mode="bilinear", align_corners=False)
-        res = torch.cat(res, dim=1)
-        res = self.project(res)
-        res = F.dropout(res, self.dropout, training=self.training) if self.dropout > 0 else res
+        res = self.project(torch.cat(res, dim=1))
+        if self.dropout > 0:
+            res = F.dropout(res, self.dropout, training=self.training)
         return res

@@ -1,7 +1,7 @@
 from fvcore.common.param_scheduler import MultiStepParamScheduler
 
-from detectron2.config import LazyCall as L
-from detectron2.solver import WarmupParamScheduler
+from detectron2.config.lazy import LazyCall as L
+from detectron2.solver.lr_scheduler import WarmupParamScheduler
 
 from .cascade_mask_rcnn_mvitv2_b_3x import model, optimizer, train
 from .common.coco_loader_lsj import dataloader
@@ -15,8 +15,7 @@ model.backbone.bottom_up.drop_path_rate = 0.5
 
 train.init_checkpoint = "detectron2://ImageNetPretrained/mvitv2/MViTv2_L_in21k.pyth"
 
-# Schedule
-# 50ep = 184375 // 2  iters * 64 images/iter / 118000 images/ep
+# 50ep = 184375 // 2 iters * 64 images/iter / 118000 images/ep
 train.max_iter = 184375 // 2
 lr_multiplier = L(WarmupParamScheduler)(
     scheduler=L(MultiStepParamScheduler)(

@@ -5,22 +5,9 @@ import torch
 
 from detectron2.solver.lr_scheduler import LRScheduler, _get_warmup_factor_at_iter
 
-# NOTE: PyTorch's LR scheduler interface uses names that assume the LR changes
-# only on epoch boundaries. We typically use iteration based schedules instead.
-# As a result, "epoch" (e.g., as in self.last_epoch) should be understood to mean
-# "iteration" instead.
-
-# FIXME: ideally this would be achieved with a CombinedLRScheduler, separating
-# MultiStepLR with WarmupLR but the current LRScheduler design doesn't allow it.
-
 
 class WarmupPolyLR(LRScheduler):
-    """
-    Poly learning rate schedule used to train DeepLab.
-    Paper: DeepLab: Semantic Image Segmentation with Deep Convolutional Nets,
-        Atrous Convolution, and Fully Connected CRFs.
-    Reference: https://github.com/tensorflow/models/blob/21b73d22f3ed05b650e85ac50849408dd36de32e/research/deeplab/utils/train_utils.py#L337  # noqa
-    """
+    """Polynomial decay with warmup; `last_epoch` counts iterations."""
 
     def __init__(
         self,
@@ -42,21 +29,13 @@ class WarmupPolyLR(LRScheduler):
         super().__init__(optimizer, last_epoch)
 
     def get_lr(self) -> List[float]:
-        warmup_factor = _get_warmup_factor_at_iter(
+        warmup = _get_warmup_factor_at_iter(
             self.warmup_method, self.last_epoch, self.warmup_iters, self.warmup_factor
         )
-        if self.constant_ending > 0 and warmup_factor == 1.0:
-            # Constant ending lr.
-            if (
-                math.pow((1.0 - self.last_epoch / self.max_iters), self.power)
-                < self.constant_ending
-            ):
-                return [base_lr * self.constant_ending for base_lr in self.base_lrs]
-        return [
-            base_lr * warmup_factor * math.pow((1.0 - self.last_epoch / self.max_iters), self.power)
-            for base_lr in self.base_lrs
-        ]
+        poly = math.pow(1.0 - self.last_epoch / self.max_iters, self.power)
+        if self.constant_ending > 0 and warmup == 1.0 and poly < self.constant_ending:
+            return [lr * self.constant_ending for lr in self.base_lrs]
+        return [lr * warmup * poly for lr in self.base_lrs]
 
     def _compute_values(self) -> List[float]:
-        # The new interface
         return self.get_lr()

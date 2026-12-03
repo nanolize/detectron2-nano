@@ -1,5 +1,3 @@
-# -*- coding: utf-8 -*-
-
 import warnings
 
 from .flatten import TracingAdapter
@@ -8,15 +6,12 @@ from .torchscript import dump_torchscript_IR, scripting_with_instances
 try:
     from caffe2.proto import caffe2_pb2 as _tmp
     from caffe2.python import core
-
-    # caffe2 is optional
 except ImportError:
-    pass
+    pass  # caffe2 is optional
 else:
     from .api import *
 
 
-# TODO: Update ONNX Opset version and run tests when a newer PyTorch is supported
 STABLE_ONNX_OPSET_VERSION = 11
 
 

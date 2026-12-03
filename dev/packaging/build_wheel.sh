@@ -1,5 +1,6 @@
 #!/bin/bash
-# Copyright (c) Facebook, Inc. and its affiliates.
+# Builds one wheel inside a manylinux container, for the versions in the environment:
+# CU_VERSION (cu101), D2_VERSION_SUFFIX (+cu101 or empty), PYTHON_VERSION (3.7), PYTORCH_VERSION (1.4)
 set -ex
 
 ldconfig  # https://github.com/NVIDIA/nvidia-docker/issues/854
@@ -8,10 +9,9 @@ script_dir="$( cd "$( dirname "${BASH_SOURCE[0]}" )" >/dev/null 2>&1 && pwd )"
 . "$script_dir/pkg_helpers.bash"
 
 echo "Build Settings:"
-echo "CU_VERSION: $CU_VERSION"                 # e.g. cu101
-echo "D2_VERSION_SUFFIX: $D2_VERSION_SUFFIX"   # e.g. +cu101 or ""
-echo "PYTHON_VERSION: $PYTHON_VERSION"         # e.g. 3.7
-echo "PYTORCH_VERSION: $PYTORCH_VERSION"       # e.g. 1.4
+for name in CU_VERSION D2_VERSION_SUFFIX PYTHON_VERSION PYTORCH_VERSION; do
+  echo "$name: ${!name}"
+done
 
 setup_cuda
 setup_wheel_python
@@ -23,7 +23,7 @@ pip_install pip numpy -U
 pip_install "torch==$PYTORCH_VERSION" \
   -f https://download.pytorch.org/whl/"$CU_VERSION"/torch_stable.html
 
-# use separate directories to allow parallel build
+# a build directory of its own, so that builds can run in parallel
 BASE_BUILD_DIR=build/$CU_VERSION-py$PYTHON_VERSION-pt$PYTORCH_VERSION
 python setup.py \
   build -b "$BASE_BUILD_DIR" \

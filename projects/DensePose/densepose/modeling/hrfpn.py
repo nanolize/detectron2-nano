@@ -1,6 +1,4 @@
 # Copyright (c) Facebook, Inc. and its affiliates.
-
-# pyre-unsafe
 """
 MIT License
 Copyright (c) 2019 Microsoft
@@ -25,26 +23,21 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from detectron2.layers import ShapeSpec
-from detectron2.modeling.backbone import BACKBONE_REGISTRY
+from detectron2.layers.shape_spec import ShapeSpec
 from detectron2.modeling.backbone.backbone import Backbone
+from detectron2.modeling.backbone.build import BACKBONE_REGISTRY
 
 from .hrnet import build_pose_hrnet_backbone
 
 
 class HRFPN(Backbone):
-    """HRFPN (High Resolution Feature Pyramids)
-    Transforms outputs of HRNet backbone so they are suitable for the ROI_heads
-    arXiv: https://arxiv.org/abs/1904.04514
-    Adapted from https://github.com/open-mmlab/mmdetection/blob/master/mmdet/models/necks/hrfpn.py
-    Args:
-        bottom_up: (list) output of HRNet
-        in_features (list): names of the input features (output of HRNet)
-        in_channels (list): number of channels for each branch
-        out_channels (int): output channels of feature pyramids
-        n_out_features (int): number of output stages
-        pooling (str): pooling for generating feature pyramids (from {MAX, AVG})
-        share_conv (bool): Have one conv per output, or share one with all the outputs
+    """
+    High Resolution Feature Pyramids (https://arxiv.org/abs/1904.04514), adapted from
+    mmdetection: turns the `in_features` of the HRNet `bottom_up`, which have `in_channels`
+    (a list), into `n_out_features` maps "p1", "p2", ... of `out_channels` at strides 4, 8, ...
+    Unlike mmdetection, the inputs are upsampled by transposed convolutions and one strided
+    convolution per output replaces reduction and pooling. `share_conv` uses one output
+    convolution for all outputs.
     """
 
     def __init__(
@@ -57,7 +50,7 @@ class HRFPN(Backbone):
         pooling="AVG",
         share_conv=False,
     ):
-        super(HRFPN, self).__init__()
+        super().__init__()
         assert isinstance(in_channels, list)
         self.bottom_up = bottom_up
         self.in_features = in_features
@@ -67,119 +60,74 @@ class HRFPN(Backbone):
         self.num_ins = len(in_channels)
         self.share_conv = share_conv
 
-        if self.share_conv:
-            self.fpn_conv = nn.Conv2d(
-                in_channels=out_channels, out_channels=out_channels, kernel_size=3, padding=1
-            )
+        def out_conv():
+            return nn.Conv2d(out_channels, out_channels, kernel_size=3, padding=1)
+
+        if share_conv:
+            self.fpn_conv = out_conv()
         else:
-            self.fpn_conv = nn.ModuleList()
-            for _ in range(self.n_out_features):
-                self.fpn_conv.append(
-                    nn.Conv2d(
-                        in_channels=out_channels,
-                        out_channels=out_channels,
-                        kernel_size=3,
-                        padding=1,
-                    )
-                )
-
-        # Custom change: Replaces a simple bilinear interpolation
-        self.interp_conv = nn.ModuleList()
-        for i in range(len(self.in_features)):
-            self.interp_conv.append(
-                nn.Sequential(
-                    nn.ConvTranspose2d(
-                        in_channels=in_channels[i],
-                        out_channels=in_channels[i],
-                        kernel_size=4,
-                        stride=2**i,
-                        padding=0,
-                        output_padding=0,
-                        bias=False,
-                    ),
-                    nn.BatchNorm2d(in_channels[i], momentum=0.1),
-                    nn.ReLU(inplace=True),
-                )
+            self.fpn_conv = nn.ModuleList([out_conv() for _ in range(n_out_features)])
+        self.interp_conv = nn.ModuleList(
+            nn.Sequential(
+                nn.ConvTranspose2d(
+                    in_channels[i], in_channels[i], kernel_size=4, stride=2**i, bias=False
+                ),
+                nn.BatchNorm2d(in_channels[i]),
+                nn.ReLU(inplace=True),
             )
-
-        # Custom change: Replaces a couple (reduction conv + pooling) by one conv
-        self.reduction_pooling_conv = nn.ModuleList()
-        for i in range(self.n_out_features):
-            self.reduction_pooling_conv.append(
-                nn.Sequential(
-                    nn.Conv2d(sum(in_channels), out_channels, kernel_size=2**i, stride=2**i),
-                    nn.BatchNorm2d(out_channels, momentum=0.1),
-                    nn.ReLU(inplace=True),
-                )
+            for i in range(len(in_features))
+        )
+        self.reduction_pooling_conv = nn.ModuleList(
+            nn.Sequential(
+                nn.Conv2d(sum(in_channels), out_channels, kernel_size=2**i, stride=2**i),
+                nn.BatchNorm2d(out_channels),
+                nn.ReLU(inplace=True),
             )
+            for i in range(n_out_features)
+        )
+        self.pooling = F.max_pool2d if pooling == "MAX" else F.avg_pool2d
 
-        if pooling == "MAX":
-            self.pooling = F.max_pool2d
-        else:
-            self.pooling = F.avg_pool2d
+        self._out_features = ["p%d" % (i + 1) for i in range(n_out_features)]
+        self._out_feature_channels = {name: out_channels for name in self._out_features}
+        self._out_feature_strides = {
+            name: 2 ** (i + 2) for i, name in enumerate(self._out_features)
+        }
 
-        self._out_features = []
-        self._out_feature_channels = {}
-        self._out_feature_strides = {}
-
-        for i in range(self.n_out_features):
-            self._out_features.append("p%d" % (i + 1))
-            self._out_feature_channels.update({self._out_features[-1]: self.out_channels})
-            self._out_feature_strides.update({self._out_features[-1]: 2 ** (i + 2)})
-
-    # default init_weights for conv(msra) and norm in ConvModule
     def init_weights(self):
         for m in self.modules():
             if isinstance(m, nn.Conv2d):
                 nn.init.kaiming_normal_(m.weight, a=1)
                 nn.init.constant_(m.bias, 0)
 
-    # pyrefly: ignore [bad-override]
     def forward(self, inputs):
         bottom_up_features = self.bottom_up(inputs)
         assert len(bottom_up_features) == len(self.in_features)
-        inputs = [bottom_up_features[f] for f in self.in_features]
-
-        outs = []
-        for i in range(len(inputs)):
-            outs.append(self.interp_conv[i](inputs[i]))
-        shape_2 = min(o.shape[2] for o in outs)
-        shape_3 = min(o.shape[3] for o in outs)
-        out = torch.cat([o[:, :, :shape_2, :shape_3] for o in outs], dim=1)
-        outs = []
-        for i in range(self.n_out_features):
-            outs.append(self.reduction_pooling_conv[i](out))
-        for i in range(len(outs)):  # Make shapes consistent
-            outs[-1 - i] = outs[-1 - i][
-                :, :, : outs[-1].shape[2] * 2**i, : outs[-1].shape[3] * 2**i
-            ]
+        outs = [
+            conv(bottom_up_features[f]) for conv, f in zip(self.interp_conv, self.in_features)
+        ]
+        height = min(o.shape[2] for o in outs)
+        width = min(o.shape[3] for o in outs)
+        out = torch.cat([o[:, :, :height, :width] for o in outs], dim=1)
+        outs = [conv(out) for conv in self.reduction_pooling_conv]
+        # Crop every level to an exact multiple of the size of the coarsest one.
+        height, width = outs[-1].shape[2:]
         outputs = []
-        for i in range(len(outs)):
-            if self.share_conv:
-                outputs.append(self.fpn_conv(outs[i]))
-            else:
-                outputs.append(self.fpn_conv[i](outs[i]))
-
+        for i, o in enumerate(outs):
+            scale = 2 ** (len(outs) - 1 - i)
+            o = o[:, :, : height * scale, : width * scale]
+            outputs.append(self.fpn_conv(o) if self.share_conv else self.fpn_conv[i](o))
         assert len(self._out_features) == len(outputs)
         return dict(zip(self._out_features, outputs))
 
 
 @BACKBONE_REGISTRY.register()
 def build_hrfpn_backbone(cfg, input_shape: ShapeSpec) -> HRFPN:
-
-    in_channels = cfg.MODEL.HRNET.STAGE4.NUM_CHANNELS
-    in_features = ["p%d" % (i + 1) for i in range(cfg.MODEL.HRNET.STAGE4.NUM_BRANCHES)]
-    n_out_features = len(cfg.MODEL.ROI_HEADS.IN_FEATURES)
-    out_channels = cfg.MODEL.HRNET.HRFPN.OUT_CHANNELS
-    hrnet = build_pose_hrnet_backbone(cfg, input_shape)
-    hrfpn = HRFPN(
-        hrnet,
-        in_features,
-        n_out_features,
-        in_channels,
-        out_channels,
+    return HRFPN(
+        build_pose_hrnet_backbone(cfg, input_shape),
+        in_features=["p%d" % (i + 1) for i in range(cfg.MODEL.HRNET.STAGE4.NUM_BRANCHES)],
+        n_out_features=len(cfg.MODEL.ROI_HEADS.IN_FEATURES),
+        in_channels=cfg.MODEL.HRNET.STAGE4.NUM_CHANNELS,
+        out_channels=cfg.MODEL.HRNET.HRFPN.OUT_CHANNELS,
         pooling="AVG",
         share_conv=False,
     )
-
-    return hrfpn
