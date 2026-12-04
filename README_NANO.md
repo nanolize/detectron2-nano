@@ -4,16 +4,16 @@
 
 # detectron2-nano
 
-[![nanolized by nanolize](https://img.shields.io/badge/nanolized_by-nanolize-76B900?style=flat&labelColor=050607)](https://nanolize.github.io/nanolize-project-page/)
+[![nanolized by nanolize](https://img.shields.io/badge/nanolized_by-nanolize-76B900?style=flat&labelColor=050607)](https://nvlabs.github.io/nanolize/)
 [![Upstream](https://img.shields.io/badge/upstream-facebookresearch%2Fdetectron2%40247691a1-050607?style=flat&labelColor=16181B)](https://github.com/facebookresearch/detectron2/tree/247691a1c292654867deb35cabb27f18d75a1363)
 [![Rewritten Tokens](https://img.shields.io/badge/rewritten_tokens-%E2%88%9236.0%25-76B900?style=flat&labelColor=050607)](#2-size--scope-breakdown)
 [![Behavior Checks](https://img.shields.io/badge/behavior_checks-222%2F222_pass-76B900?style=flat&labelColor=050607)](#3-verification--benchmarks)
 [![License](https://img.shields.io/badge/license-Apache--2.0-4C7614?style=flat&labelColor=050607)](LICENSE)
-[![Verification Demo](https://img.shields.io/badge/demo-verification_report-76B900?style=flat&labelColor=050607)](https://nanolize.github.io/nanolize-project-page/results/detectron2/)
+[![Verification Demo](https://img.shields.io/badge/demo-verification_report-76B900?style=flat&labelColor=050607)](https://nvlabs.github.io/nanolize/results/detectron2/)
 
-A [*nanolize*](https://nanolize.github.io/nanolize-project-page/) rewrite of [`facebookresearch/detectron2`](https://github.com/facebookresearch/detectron2/tree/247691a1c292654867deb35cabb27f18d75a1363) at commit `247691a1` — **36.0% fewer rewritten tokens**, keeping all **96 / 96 capabilities** and passing all **222 / 222 frozen behavior checks** and **2 / 2 CPU performance criteria**.
+A [*nanolize*](https://nvlabs.github.io/nanolize/) rewrite of [`facebookresearch/detectron2`](https://github.com/facebookresearch/detectron2/tree/247691a1c292654867deb35cabb27f18d75a1363) at commit `247691a1` — **36.0% fewer rewritten tokens**, keeping all **96 / 96 capabilities** and passing all **222 / 222 frozen behavior checks** and **2 / 2 CPU performance criteria**.
 
-> The original upstream README is preserved in [`README.md`](README.md). To inspect the exact rewrite diff against the upstream snapshot, run `git diff HEAD~1 HEAD`.
+> The original upstream README is preserved in [`README.md`](README.md). To inspect the exact rewrite diff against the upstream snapshot, run `git diff bbb16aab 82f36d33` (the upstream snapshot and the rewrite, the first two commits of this repository).
 
 ---
 
@@ -33,8 +33,9 @@ A [*nanolize*](https://nanolize.github.io/nanolize-project-page/) rewrite of [`f
 | **Installation Checks** | **3 / 3 passed** (build, install, import) |
 | **Performance Criteria** | **2 / 2 CPU criteria passed** (`data-loading`; 3 GPU claims not measured in CPU-only run) |
 | **Run Status** | `completed_with_gaps` (see [Section 4](#4-verification-scope--known-gaps)) |
+| **Run Cost & Wall Time** | `$468.85` · `3h 20min` |
 | **Harness & Agent** | *nanolize* (`main@2841a15f`) · Claude Fable 5.2 (`effort=high`, `scope=all`, `performance=on`) · `2026-12-02` |
-| **Interactive Demo** | [nanolize.github.io/nanolize-project-page/results/detectron2/](https://nanolize.github.io/nanolize-project-page/results/detectron2/) |
+| **Interactive Demo** | [nvlabs.github.io/nanolize/results/detectron2/](https://nvlabs.github.io/nanolize/results/detectron2/) |
 
 ---
 
@@ -66,6 +67,7 @@ Measured across source and configuration files (excluding tests):
 | **Installation checks** | **3 / 3 pass** | Package builds, installs, and imports cleanly |
 | **Performance criteria** | **2 / 2 pass** | `benchmark-data` and `benchmark-data-advanced` (CPU, 5 reps, 20% tolerance) |
 | **Upstream unit test replay (CPU)** | `303 pass / 1 fail / 29 skip` | Original: `307 pass / 1 fail / 29 skip`; same 1 failure on both; 1 test file (4 tests) imports a removed private helper |
+| **Run cost & wall time** | `$468.85` · `3h 20min` | End-to-end *nanolize* rewrite run (queueing not counted) |
 
 ### 3.2 Post-Delivery Equivalence (Pretrained Inference & Training)
 
@@ -157,15 +159,15 @@ python -m pytest tests
 - **Consolidated modules**: 35 source files (primarily DensePose converters, samplers, and transforms) were merged into fewer modules (`32` internal module paths consolidated; `1` unused public symbol `Scores` removed; `0` contract names dropped).
 - **Non-functional repo files trimmed**: GitHub Actions workflows, issue/PR templates, Sphinx docs markdowns, `GETTING_STARTED.md`, `INSTALL.md`, `MODEL_ZOO.md`, and per-directory READMEs were removed during nanolization.
 - **Preserved documentation**: Upstream [`README.md`](README.md) is kept at the repository root with a top notice linking here, and [`LICENSE`](LICENSE) is preserved verbatim.
-- **Inspecting exact changes**: Commit 1 (`HEAD~1`) is the unmodified upstream snapshot at `247691a1`; Commit 2 (`HEAD`) applies the nanolized rewrite and documentation.
+- **Inspecting exact changes**: Commit 1 (`bbb16aab`) is the unmodified upstream snapshot at `247691a1`; Commit 2 (`82f36d33`) applies the nanolized rewrite and documentation. Later commits change this document only.
 
 ---
 
 ## 7. About *nanolize*, License & Citation
 
-[*nanolize*](https://nanolize.github.io/nanolize-project-page/) rewrites a repository from scratch into a nano one — cutting code tokens while preserving selected behaviors under frozen verification.
+[*nanolize*](https://nvlabs.github.io/nanolize/) rewrites a repository from scratch into a nano one — cutting code tokens while preserving selected behaviors under frozen verification.
 
-- **Project Page**: [nanolize.github.io/nanolize-project-page/](https://nanolize.github.io/nanolize-project-page/)
+- **Project Page**: [nvlabs.github.io/nanolize/](https://nvlabs.github.io/nanolize/)
 - **Documentation**: [ggeeyyi.github.io/nanolize-docs/](https://ggeeyyi.github.io/nanolize-docs/)
 - **Organization**: [github.com/nanolize](https://github.com/nanolize)
 

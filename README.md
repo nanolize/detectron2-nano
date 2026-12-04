@@ -1,8 +1,8 @@
 > [!IMPORTANT]
-> **This repository is a [*nanolized*](https://nanolize.github.io/nanolize-project-page/) rewrite of [`facebookresearch/detectron2`](https://github.com/facebookresearch/detectron2/tree/247691a1c292654867deb35cabb27f18d75a1363)** (`247691a1`).
+> **This repository is a [*nanolized*](https://nvlabs.github.io/nanolize/) rewrite of [`facebookresearch/detectron2`](https://github.com/facebookresearch/detectron2/tree/247691a1c292654867deb35cabb27f18d75a1363)** (`247691a1`).
 > **−36.0% rewritten tokens** (`576,472 → 368,720`) · **96 / 96 capabilities kept** · **222 / 222 frozen behavior checks pass** · **2 / 2 CPU performance criteria pass**
 >
-> 👉 **Read [`README_NANO.md`](README_NANO.md)** for full nanolization metrics, verification evidence, benchmarks, differences from upstream, and known gaps, or view the **[interactive verification demo](https://nanolize.github.io/nanolize-project-page/results/detectron2/)**.
+> 👉 **Read [`README_NANO.md`](README_NANO.md)** for full nanolization metrics, verification evidence, benchmarks, differences from upstream, and known gaps, or view the **[interactive verification demo](https://nvlabs.github.io/nanolize/results/detectron2/)**.
 > The original upstream README is preserved below.
 
 ---
